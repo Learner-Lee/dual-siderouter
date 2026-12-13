@@ -19,25 +19,25 @@ vrrp_script chk_side_router {
 
 vrrp_instance VI_SIDEROUTER {
     state BACKUP
-    interface ${MASTER_IFACE}
-    virtual_router_id ${VRRP_VRID}
-    priority ${MASTER_PRIORITY}
+    interface {{MASTER_IFACE}}
+    virtual_router_id {{VRRP_VRID}}
+    priority {{MASTER_PRIORITY}}
     advert_int 1
-    preempt_delay ${MASTER_PREEMPT_DELAY}
+    preempt_delay {{MASTER_PREEMPT_DELAY}}
 
     # Unicast VRRP eliminates consumer-switch / bridge multicast IGMP snooping split-brain
-    unicast_src_ip ${MASTER_IP}
+    unicast_src_ip {{MASTER_IP}}
     unicast_peer {
-        ${BACKUP_IP}
+        {{BACKUP_IP}}
     }
 
     authentication {
         auth_type PASS
-        auth_pass ${VRRP_AUTH_PASS}
+        auth_pass {{VRRP_AUTH_PASS}}
     }
 
     virtual_ipaddress {
-        ${VIP}/24 dev ${MASTER_IFACE}
+        {{VIP}}/{{VIP_PREFIX}} dev {{MASTER_IFACE}}
     }
 
     track_script {

@@ -1,8 +1,8 @@
 # MosDNS v5 Configuration Template for Ubuntu Master Side Router
 # Listens on 0.0.0.0:53 (UDP + TCP), splits CN vs overseas DNS,
-# answers local health check (${HEALTH_PROBE_DOMAIN} -> ${VIP}),
-# blocks HTTPS/SVCB (qtype 65) to avoid IPv6/ECH bypass quirks,
-# and populates nftables @tailscale_dyn_v4 dynamically for Tailscale control/DERP.
+# answers local health check ({{HEALTH_PROBE_DOMAIN}} -> {{VIP}}),
+# blocks AAAA (qtype 28) & HTTPS/SVCB (qtype 65),
+# and optionally populates nftables @tailscale_dyn_v4 dynamically.
 
 log:
   level: warn
@@ -19,7 +19,7 @@ plugins:
     type: hosts
     args:
       entries:
-        - "${HEALTH_PROBE_DOMAIN} ${VIP}"
+        - "{{HEALTH_PROBE_DOMAIN}} {{VIP}}"
 
   - tag: geosite_cn
     type: domain_set
@@ -99,21 +99,7 @@ plugins:
       - matches: has_resp
         exec: accept
 
-      # Tailscale domains: resolve directly & dynamically populate nftables bypass sets
-      - matches: qname $tailscale_domains
-        exec: $forward_local
-      - matches:
-          - qname $tailscale_domains
-          - has_resp
-        exec: nftset ip,mihomo_nat,tailscale_dyn_v4,ipv4_addr,32
-      - matches:
-          - qname $tailscale_domains
-          - has_resp
-        exec: nftset ip,mihomo,tailscale_dyn_v4,ipv4_addr,32
-      - matches:
-          - qname $tailscale_domains
-          - has_resp
-        exec: accept
+{{MOSDNS_TAILSCALE_RULES}}
 
       # Domestic domains -> AliDNS IP-DoH
       - matches: qname $geosite_cn

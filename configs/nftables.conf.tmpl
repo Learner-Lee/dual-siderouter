@@ -6,12 +6,13 @@
 # 1. Scoped table management ONLY (`table ip mihomo_nat` & `table ip mihomo`) —
 #    NEVER runs `flush ruleset` so Tailscale/Docker/UFW tables remain untouched.
 # 2. TCP uses `redirect to :7892` (not TPROXY) so Tailscale / Mac TUN / local
-#    socket semantics never break; UDP uses `tproxy to :7895`.
-# 3. Explicit single-arm SNAT (`snat to ${MASTER_IP}`) on forwarded LAN traffic
-#    prevents asymmetric routing when clients use VIP ${VIP} as gateway.
+#    socket semantics never break; UDP uses `tproxy to :7895` with
+#    `socket transparent 1` fast-path and `udp dport 53 return`.
+# 3. Explicit single-arm SNAT (`snat to {{MASTER_IP}}`) on forwarded LAN traffic
+#    prevents asymmetric routing when clients use VIP {{VIP}} as gateway.
 # 4. `ct direction reply return` avoids hijacking return packets.
 # 5. Bypass sets: reserved RFC1918/CGNAT, China IPv4, `@proxy_direct_v4`,
-#    static `@tailscale_lan_v4`, and MosDNS-populated 24h `@tailscale_dyn_v4`.
+#    optional static `@tailscale_lan_v4` + dynamic 24h `@tailscale_dyn_v4`.
 # ==============================================================================
 
 table ip mihomo_nat
@@ -42,12 +43,16 @@ table ip mihomo_nat {
 
     set proxy_direct_v4 {
         type ipv4_addr
-        elements = { ${PROXY_DIRECT_IPS} }
+        flags interval
+        auto-merge
+{{PROXY_DIRECT_ELEMENTS_LINE}}
     }
 
     set tailscale_lan_v4 {
         type ipv4_addr
-        elements = { ${TAILSCALE_STATIC_IPS} }
+        flags interval
+        auto-merge
+{{TAILSCALE_STATIC_ELEMENTS_LINE}}
     }
 
     set tailscale_dyn_v4 {
@@ -66,37 +71,34 @@ table ip mihomo_nat {
     chain prerouting {
         type nat hook prerouting priority dstnat; policy accept;
 
-        # Never touch loopback, reply packets, or Tailscale-marked flows
+        # Never touch loopback or reply packets
         iifname "lo" return
-        iifname "tailscale0" return
         ct direction reply return
-        meta mark & 0xff0000 == 0x80000 return
+{{TAILSCALE_NAT_PREROUTING_IFACE_RULES}}
 
-        # Hijack LAN DNS (:53) to local MosDNS
-        ip saddr ${LAN_SUBNET} udp dport 53 redirect to :53
-        ip saddr ${LAN_SUBNET} tcp dport 53 redirect to :53
+        # Hijack LAN DNS (:53) on MASTER_IFACE to local MosDNS
+        iifname "{{MASTER_IFACE}}" ip saddr {{LAN_SUBNET}} udp dport 53 redirect to :53
+        iifname "{{MASTER_IFACE}}" ip saddr {{LAN_SUBNET}} tcp dport 53 redirect to :53
 
-        # Bypass local/reserved, direct proxy servers, Tailscale control/DERP, and China IPs
+        # Bypass local/reserved, direct proxy servers, optional Tailscale control/DERP, and China IPs
         ip daddr @reserved_v4 return
         ip daddr @proxy_direct_v4 return
-        ip daddr @tailscale_lan_v4 return
-        ip daddr @tailscale_dyn_v4 return
+{{TAILSCALE_NAT_BYPASS_RULES}}
         ip daddr @china_v4 return
 
-        # Transparent TCP proxy via Mihomo redir-port
-        ip saddr ${LAN_SUBNET} meta l4proto tcp redirect to :7892
+        # Transparent TCP proxy via Mihomo redir-port (scoped to LAN interface)
+        iifname "{{MASTER_IFACE}}" ip saddr {{LAN_SUBNET}} meta l4proto tcp redirect to :7892
     }
 
     chain output {
         type nat hook output priority -100; policy accept;
 
-        # Avoid proxy loops for Mihomo itself, root/system Tailscale marks, and local/CN traffic
+        # Avoid proxy loops for Mihomo itself, optional Tailscale marks, and local/CN traffic
         meta skgid "mihomo" return
-        meta mark & 0xff0000 == 0x80000 return
+{{TAILSCALE_NAT_OUTPUT_MARK_RULES}}
         ip daddr @reserved_v4 return
         ip daddr @proxy_direct_v4 return
-        ip daddr @tailscale_lan_v4 return
-        ip daddr @tailscale_dyn_v4 return
+{{TAILSCALE_NAT_BYPASS_RULES}}
         ip daddr @china_v4 return
 
         meta l4proto tcp redirect to :7892
@@ -106,7 +108,7 @@ table ip mihomo_nat {
         type nat hook postrouting priority srcnat; policy accept;
 
         # Explicit single-arm SNAT to base IP (never VIP) so replies always return to this host
-        oifname "${MASTER_IFACE}" ip saddr ${LAN_SUBNET} ip daddr != ${LAN_SUBNET} snat to ${MASTER_IP}
+        oifname "{{MASTER_IFACE}}" ip saddr {{LAN_SUBNET}} ip daddr != {{LAN_SUBNET}} snat to {{MASTER_IP}}
     }
 }
 
@@ -132,12 +134,16 @@ table ip mihomo {
 
     set proxy_direct_v4 {
         type ipv4_addr
-        elements = { ${PROXY_DIRECT_IPS} }
+        flags interval
+        auto-merge
+{{PROXY_DIRECT_ELEMENTS_LINE}}
     }
 
     set tailscale_lan_v4 {
         type ipv4_addr
-        elements = { ${TAILSCALE_STATIC_IPS} }
+        flags interval
+        auto-merge
+{{TAILSCALE_STATIC_ELEMENTS_LINE}}
     }
 
     set tailscale_dyn_v4 {
@@ -156,21 +162,25 @@ table ip mihomo {
     chain prerouting {
         type filter hook prerouting priority mangle; policy accept;
 
+        # Fast-path already-established TPROXY sockets
+        socket transparent 1 meta mark set 0x1 accept
+
         iifname "lo" return
-        iifname "tailscale0" return
         ct direction reply return
-        meta mark & 0xff0000 == 0x80000 return
+{{TAILSCALE_TPROXY_PREROUTING_IFACE_RULES}}
+
+        # Let LAN DNS UDP/53 pass to mihomo_nat dstnat redirect (never steal in mangle!)
+        udp dport 53 return
 
         ip daddr @reserved_v4 return
         ip daddr @proxy_direct_v4 return
-        ip daddr @tailscale_lan_v4 return
-        ip daddr @tailscale_dyn_v4 return
+{{TAILSCALE_TPROXY_BYPASS_RULES}}
         ip daddr @china_v4 return
 
         # Reject overseas QUIC (UDP/443) so browsers cleanly fall back to TCP/443
-        ip saddr ${LAN_SUBNET} udp dport 443 reject
+        iifname "{{MASTER_IFACE}}" ip saddr {{LAN_SUBNET}} udp dport 443 reject
 
-        # Transparent UDP proxy via Mihomo tproxy-port
-        ip saddr ${LAN_SUBNET} meta l4proto udp meta mark set 0x1 tproxy ip to 127.0.0.1:7895 accept
+        # Transparent UDP proxy via Mihomo tproxy-port (scoped to LAN interface)
+        iifname "{{MASTER_IFACE}}" ip saddr {{LAN_SUBNET}} meta l4proto udp meta mark set 0x1 tproxy to :7895 accept
     }
 }

@@ -3,13 +3,15 @@
 # Single-source-of-truth Mihomo config rolling sync script for dual-siderouter.
 #
 # Safety guarantees:
-# - Local PyYAML UniqueKeyLoader structural + duplicate-key + post-build checks
+# - Freezes SRC_YAML into a temp snapshot once (validation, SHA-256 & uploads use identical bytes).
+# - Shared PyYAML UniqueKeyLoader structural + duplicate-key + post-build checks
 #   (explicit `if ... raise SystemExit(...)`, safe under `python3 -O`).
 # - Comment-safe anchored slicing at `proxies:` & scoped `rule-providers:` path rewrite.
-# - Strict live VIP probe (`HAS_VIP` / `NO_VIP` + rc==0; aborts on UNKNOWN/split-brain/no-holder).
+# - Rejects `--example --apply`, conflicting `--dry-run --apply`, and placeholder secrets.
+# - Strict live VIP probe (`HAS_VIP` / `NO_VIP` + rc==0; distinguishes grep rc=1 vs rc>1).
 # - Portable local lockdir (`/tmp/sync-mihomo-config.lock`, cleaned on EXIT).
-# - Rolling order: deploys CURRENT BACKUP first -> health check -> re-verify VIP ->
-#   deploys CURRENT MASTER second -> final read-only VIP check (`STATE_UNCERTAIN` on anomaly).
+# - Rolling order: deploys CURRENT STANDBY first -> health check -> re-verify VIP ->
+#   deploys CURRENT ACTIVE HOLDER second -> final read-only VIP check (`STATE_UNCERTAIN`).
 # - Remote `umask 077`, `mktemp -d`, SHA-256 verification, strict PyYAML secret preservation
 #   on Master, BusyBox `flock` on Backup, same-filesystem atomic staging, and verified
 #   auto-rollback (`MASTER_ROLLBACK_OK`/`FAILED`, `BACKUP_ROLLBACK_OK`/`FAILED`).
@@ -32,23 +34,31 @@ MODE_SET=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run)
-      if [ "$MODE_SET" -eq 1 ]; then echo "ERROR: conflicting mode flags" >&2; exit 2; fi
+      if [ "$MODE_SET" -eq 1 ]; then echo "ERROR: conflicting mode flags (--dry-run / --apply)" >&2; exit 2; fi
       MODE="dry-run"; MODE_SET=1 ;;
     --apply)
-      if [ "$MODE_SET" -eq 1 ]; then echo "ERROR: conflicting mode flags" >&2; exit 2; fi
+      if [ "$MODE_SET" -eq 1 ]; then echo "ERROR: conflicting mode flags (--dry-run / --apply)" >&2; exit 2; fi
       MODE="apply"; MODE_SET=1 ;;
     --example)
       USE_EXAMPLE_ENV=1 ;;
     -h|--help)
-      sed -n '2,23p' "$0"; exit 0 ;;
+      sed -n '2,25p' "$0"; exit 0 ;;
     *)
       echo "ERROR: unknown argument: $arg (use --dry-run, --apply, or --example)" >&2
       exit 2 ;;
   esac
 done
 
+if [ "$USE_EXAMPLE_ENV" -eq 1 ] && [ "$MODE" = "apply" ]; then
+  echo "ERROR: --example cannot be combined with --apply" >&2
+  exit 2
+fi
+
 load_dsr_env
-require_vars VIP MASTER_SSH MASTER_IFACE BACKUP_SSH BACKUP_IFACE
+require_vars LAN_SUBNET MAIN_ROUTER_IP VIP VRRP_VRID VRRP_AUTH_PASS \
+  MASTER_IP MASTER_SSH MASTER_IFACE MASTER_PRIORITY MASTER_PREEMPT_DELAY \
+  BACKUP_IP BACKUP_SSH BACKUP_IFACE BACKUP_PRIORITY
+validate_dsr_env
 
 if [ "$USE_EXAMPLE_ENV" -eq 1 ]; then
   SRC_YAML_PATH="${DSR_REPO_ROOT}/configs/custom.example.yaml"
@@ -77,7 +87,12 @@ cleanup_local() {
 }
 trap cleanup_local EXIT
 
+# Freeze SRC_YAML once at start so validation, SHA-256, and both node uploads use identical bytes
+FROZEN_SRC="${TMP_DIR}/src_frozen.yaml"
+cp "$SRC_YAML_PATH" "$FROZEN_SRC"
+
 if [ "$MODE" = "apply" ]; then
+  reject_placeholders_for_apply "$FROZEN_SRC"
   if ! mkdir "$LOCAL_LOCKDIR" 2>/dev/null; then
     echo "ERROR: another --apply run holds local lock ${LOCAL_LOCKDIR}; aborting!" >&2
     exit 1
@@ -86,166 +101,9 @@ if [ "$MODE" = "apply" ]; then
 fi
 
 MASTER_CANDIDATE="${TMP_DIR}/master_config.yaml"
+build_master_mihomo_candidate "$FROZEN_SRC" "$MASTER_CANDIDATE"
 
-# Local strict PyYAML validation + comment-safe anchored slicing + post-build verification
-python3 - "$SRC_YAML_PATH" "$MASTER_CANDIDATE" "${EXPECTED_PROXIES:-}" <<'PYEOF'
-import re, sys
-try:
-    import yaml
-except ImportError as e:
-    raise SystemExit(f"ERROR: PyYAML is required locally: {e}")
-
-src_path, dst_path, expected_csv = sys.argv[1], sys.argv[2], sys.argv[3].strip()
-
-class UniqueKeyLoader(yaml.SafeLoader):
-    pass
-
-def construct_mapping(loader, node, deep=False):
-    mapping = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if key in mapping:
-            raise ValueError(f"Duplicate YAML key detected: {key!r}")
-        mapping[key] = loader.construct_object(value_node, deep=deep)
-    return mapping
-
-UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_mapping)
-
-with open(src_path, "r", encoding="utf-8") as f:
-    raw = f.read()
-
-data = yaml.load(raw, Loader=UniqueKeyLoader)
-if not isinstance(data, dict):
-    raise SystemExit("ERROR: source YAML root must be a mapping")
-
-required_sections = ("proxies", "proxy-groups", "rule-providers", "rules")
-for req in required_sections:
-    if req not in data or not data[req]:
-        raise SystemExit(f"ERROR: missing or empty required section '{req}' in {src_path}")
-
-proxy_names = [p.get("name") for p in data["proxies"] if isinstance(p, dict) and p.get("name")]
-if not proxy_names:
-    raise SystemExit("ERROR: no valid named proxies found")
-
-if expected_csv:
-    expected_set = {x.strip() for x in expected_csv.split(",") if x.strip()}
-    if set(proxy_names) != expected_set or len(proxy_names) != len(expected_set):
-        raise SystemExit(f"ERROR: proxy set mismatch: got {proxy_names}, expected {sorted(expected_set)}")
-
-if isinstance(data.get("dns"), dict) and data["dns"].get("enhanced-mode") == "fake-ip":
-    raise SystemExit("ERROR: fake-ip mode is forbidden (use redir-host)")
-
-# Line-anchored slice at top-level 'proxies:' (allows trailing comment, ignores '# proxies:')
-m = re.search(r"(?m)^proxies:\s*(?:#.*)?$", raw)
-if not m:
-    raise SystemExit("ERROR: cannot locate line-anchored 'proxies:' header")
-body = raw[m.start():]
-
-# Rewrite ONLY path: values under rule-providers (/etc/openclash/rule_provider/ -> /etc/mihomo/rule_provider/)
-out_lines = []
-in_rp = False
-for line in body.splitlines(keepends=True):
-    if re.match(r"^rule-providers:\s*(?:#.*)?$", line):
-        in_rp = True
-    elif in_rp and re.match(r"^[A-Za-z0-9_-]+:", line):
-        in_rp = False
-    if in_rp and re.match(r"^\s+path:\s*", line):
-        line = line.replace("/etc/openclash/rule_provider/", "/etc/mihomo/rule_provider/")
-    out_lines.append(line)
-body_master = "".join(out_lines)
-
-header = """port: 7890
-socks-port: 7891
-redir-port: 7892
-tproxy-port: 7895
-allow-lan: true
-bind-address: "*"
-mode: rule
-log-level: warning
-ipv6: false
-unified-delay: true
-tcp-concurrent: true
-external-controller: 0.0.0.0:9090
-secret: "__KEEP_SECRET__"
-profile:
-  store-selected: true
-  store-fake-ip: false
-sniffer:
-  enable: true
-  force-dns-mapping: true
-  parse-pure-ip: true
-  override-destination: false
-  sniff:
-    HTTP:
-      ports: [80, 8080-8880]
-      override-destination: true
-    TLS:
-      ports: [443, 8443]
-    QUIC:
-      ports: [443, 8443]
-  skip-domain:
-    - Mijia Cloud
-    - dlg.io.mi.com
-    - "+.push.apple.com"
-    - "+.apple.com"
-dns:
-  enable: true
-  ipv6: false
-  listen: 0.0.0.0:7874
-  enhanced-mode: redir-host
-  respect-rules: false
-  default-nameserver:
-    - 223.5.5.5:53#disable-ipv6=true
-    - 223.6.6.6:53#disable-ipv6=true
-  nameserver:
-    - 127.0.0.1:53#disable-ipv6=true
-  proxy-server-nameserver:
-    - 223.5.5.5:53#disable-ipv6=true
-    - 223.6.6.6:53#disable-ipv6=true
-  direct-nameserver:
-    - 223.5.5.5:53#disable-ipv6=true
-    - 223.6.6.6:53#disable-ipv6=true
-"""
-
-candidate_text = header + body_master
-cand_data = yaml.load(candidate_text, Loader=UniqueKeyLoader)
-if not isinstance(cand_data, dict):
-    raise SystemExit("ERROR: Master candidate YAML root must be a mapping")
-
-# Explicit post-build checks (never stripped by python3 -O)
-if not isinstance(cand_data.get("dns"), dict) or cand_data["dns"].get("enhanced-mode") != "redir-host":
-    raise SystemExit("ERROR: Master candidate must use dns.enhanced-mode == redir-host")
-if "fallback" in cand_data["dns"]:
-    raise SystemExit("ERROR: Master candidate must not contain dns.fallback")
-
-# Verify all 4 shared sections survived slicing intact with identical counts
-for req in required_sections:
-    if req not in cand_data or len(cand_data[req]) != len(data[req]):
-        got_len = len(cand_data.get(req, [])) if isinstance(cand_data.get(req), (list, dict)) else "missing"
-        raise SystemExit(f"ERROR: section '{req}' mismatch after slicing (source={len(data[req])}, candidate={got_len}; check section order relative to 'proxies:')")
-
-# Verify ZERO rule-providers still point at /etc/openclash/
-for rp_name, rp_cfg in cand_data["rule-providers"].items():
-    if isinstance(rp_cfg, dict) and "path" in rp_cfg:
-        rp_path = str(rp_cfg["path"])
-        if "/etc/openclash/" in rp_path:
-            raise SystemExit(f"ERROR: rule-provider '{rp_name}' still references /etc/openclash/: {rp_path}")
-
-with open(dst_path, "w", encoding="utf-8") as f:
-    f.write(candidate_text)
-
-print(f"VALIDATION_OK: proxies={proxy_names} groups={len(data['proxy-groups'])} providers={len(data['rule-providers'])} rules={len(data['rules'])}")
-PYEOF
-
-sha256_file() {
-  if command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print $1}'
-  else
-    sha256sum "$1" | awk '{print $1}'
-  fi
-}
-
-SRC_SHA="$(sha256_file "$SRC_YAML_PATH")"
+SRC_SHA="$(sha256_file "$FROZEN_SRC")"
 MASTER_SHA="$(sha256_file "$MASTER_CANDIDATE")"
 echo "[sync_mihomo_config] mode=${MODE} src_sha256=${SRC_SHA:0:12} master_sha256=${MASTER_SHA:0:12}"
 
@@ -253,10 +111,10 @@ if [ "$MODE" = "dry-run" ]; then
   echo "[dry-run] Local PyYAML structural + constraint + post-build validation PASSED."
   echo "[dry-run] On --apply, script will:"
   echo "  1. Acquire local lock ${LOCAL_LOCKDIR} and strictly probe live VIP (${VIP}) on MASTER (${MASTER_SSH}) & BACKUP (${BACKUP_SSH})."
-  echo "  2. Deploy to CURRENT BACKUP node FIRST (umask 077, mktemp -d, SHA-256, -t test, atomic staging, restart, health check, verified auto-rollback)."
-  echo "  3. Re-verify VIP is still uniquely held by CURRENT MASTER."
-  echo "  4. Deploy to CURRENT MASTER node SECOND with identical backup/verify/auto-rollback flow."
-  echo "  5. Run final read-only VIP check after MASTER deploy (reports STATE_UNCERTAIN on anomaly)."
+  echo "  2. Deploy to CURRENT STANDBY node FIRST (umask 077, mktemp -d, SHA-256, -t test, atomic staging, restart, health check, verified auto-rollback)."
+  echo "  3. Re-verify VIP is still uniquely held by CURRENT ACTIVE HOLDER."
+  echo "  4. Deploy to CURRENT ACTIVE HOLDER SECOND with identical backup/verify/auto-rollback flow."
+  echo "  5. Run final read-only VIP check after ACTIVE deploy (reports STATE_UNCERTAIN on anomaly)."
   exit 0
 fi
 
@@ -268,7 +126,7 @@ probe_node_vip() {
   local timeout="$3"
   local out=""
   local rc=0
-  out="$(ssh -o BatchMode=yes -o ConnectTimeout="$timeout" "$host" "out=\$(ip -4 addr show dev '${iface}') || exit 2; printf '%s\n' \"\$out\" | grep -Fq 'inet ${VIP}/' && echo HAS_VIP || echo NO_VIP")" || rc=$?
+  out="$(ssh -o BatchMode=yes -o ConnectTimeout="$timeout" "$host" "out=\$(ip -4 addr show dev '${iface}') || exit 2; printf '%s\n' \"\$out\" | grep -Fq 'inet ${VIP}/'; grc=\$?; if [ \"\$grc\" -eq 0 ]; then echo HAS_VIP; elif [ \"\$grc\" -eq 1 ]; then echo NO_VIP; else exit 3; fi")" || rc=$?
   out="$(printf '%s' "$out" | tr -d '\r\n')"
   if [ "$rc" -ne 0 ] || { [ "$out" != "HAS_VIP" ] && [ "$out" != "NO_VIP" ]; }; then
     echo "ERROR: VIP probe UNKNOWN / unreachable on ${host} (${iface}) rc=${rc} out='${out}'" >&2
@@ -438,13 +296,21 @@ RTMP="$(mktemp -d /tmp/openclash-sync.XXXXXX)"
 STAGE_OC="/etc/openclash/config/.custom.yaml.new.${REL}"
 STAGE_SEC=""
 if [ -n "$SEC_PATH" ]; then
+  if [ -d "$SEC_PATH" ] || [ -L "$SEC_PATH" ]; then
+    echo "ERROR: BACKUP_SECONDARY_YAML_PATH ($SEC_PATH) must not be a directory or symlink" >&2
+    exit 1
+  fi
+  if [ ! -d "$(dirname "$SEC_PATH")" ]; then
+    echo "ERROR: parent directory of BACKUP_SECONDARY_YAML_PATH ($(dirname "$SEC_PATH")) does not exist" >&2
+    exit 1
+  fi
   STAGE_SEC="$(dirname "$SEC_PATH")/.$(basename "$SEC_PATH").new.${REL}"
 fi
 trap 'rm -rf "$RTMP" "$STAGE_OC" "$STAGE_SEC"' EXIT
 
 base64 -d > "$RTMP/custom.yaml" <<'__PAYLOAD_B64__'
 REMOTE_BACKUP_HEAD
-    base64 < "$SRC_YAML_PATH"
+    base64 < "$FROZEN_SRC"
     printf '\n__PAYLOAD_B64__\n'
     cat <<'REMOTE_BACKUP_BODY'
 GOT_SHA="$(sha256sum "$RTMP/custom.yaml" | awk '{print $1}')"

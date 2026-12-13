@@ -5,7 +5,7 @@
 #
 # Notes:
 # - Used directly by OpenWrt OpenClash (Backup) and automatically transformed
-#   for Ubuntu Mihomo (Master) by ./scripts/sync_mihomo_config.sh
+#   for Ubuntu Mihomo (Master) by setup-master-ubuntu.sh & sync_mihomo_config.sh
 # - Keep `proxies:`, `proxy-groups:`, `rule-providers:`, and `rules:` below
 #   the top-level `proxies:` line so the sync script can slice cleanly.
 # ==============================================================================
@@ -21,7 +21,7 @@ log-level: warning
 ipv6: false
 unified-delay: true
 tcp-concurrent: true
-external-controller: 0.0.0.0:9090
+external-controller: 127.0.0.1:9090
 secret: "CHANGE_ME_MIHOMO_API_SECRET"
 
 profile:
@@ -70,7 +70,7 @@ proxies:
     type: vless
     server: 203.0.113.10
     port: 443
-    uuid: 00000000-0000-4000-8000-000000000001
+    uuid: YOUR_UUID_PRIMARY
     network: tcp
     tls: true
     udp: true
@@ -78,14 +78,14 @@ proxies:
     servername: www.example.com
     client-fingerprint: chrome
     reality-opts:
-      public-key: REPLACE_WITH_PRIMARY_REALITY_PUBLIC_KEY
+      public-key: YOUR_REALITY_PUBLIC_KEY_PRIMARY
       short-id: "01234567"
 
   - name: Node-Backup-REALITY
     type: vless
     server: 198.51.100.20
     port: 443
-    uuid: 00000000-0000-4000-8000-000000000002
+    uuid: YOUR_UUID_BACKUP
     network: tcp
     tls: true
     udp: true
@@ -93,14 +93,14 @@ proxies:
     servername: www.example.org
     client-fingerprint: chrome
     reality-opts:
-      public-key: REPLACE_WITH_BACKUP_REALITY_PUBLIC_KEY
+      public-key: YOUR_REALITY_PUBLIC_KEY_BACKUP
       short-id: "89abcdef"
 
-  - name: Node-CF-XHTTP
+  - name: Node-CF-WS
     type: vless
     server: cf.example.com
     port: 8443
-    uuid: 00000000-0000-4000-8000-000000000003
+    uuid: YOUR_UUID_CF_WS
     network: ws
     tls: true
     udp: false
@@ -120,7 +120,7 @@ proxy-groups:
     proxies:
       - Node-Primary-REALITY
       - Node-Backup-REALITY
-      - Node-CF-XHTTP
+      - Node-CF-WS
 
   - name: Proxy
     type: select
@@ -128,7 +128,7 @@ proxy-groups:
       - VPN-Primary
       - Node-Primary-REALITY
       - Node-Backup-REALITY
-      - Node-CF-XHTTP
+      - Node-CF-WS
       - DIRECT
 
   - name: Apple
@@ -149,7 +149,7 @@ proxy-groups:
       - VPN-Primary
       - Node-Primary-REALITY
       - Node-Backup-REALITY
-      - Node-CF-XHTTP
+      - Node-CF-WS
 
   - name: GlobalMedia
     type: select

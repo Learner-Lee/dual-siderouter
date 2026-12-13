@@ -18,23 +18,23 @@ vrrp_script chk_side_router {
 
 vrrp_instance VI_SIDEROUTER {
     state BACKUP
-    interface ${BACKUP_IFACE}
-    virtual_router_id ${VRRP_VRID}
-    priority ${BACKUP_PRIORITY}
+    interface {{BACKUP_IFACE}}
+    virtual_router_id {{VRRP_VRID}}
+    priority {{BACKUP_PRIORITY}}
     advert_int 1
 
-    unicast_src_ip ${BACKUP_IP}
+    unicast_src_ip {{BACKUP_IP}}
     unicast_peer {
-        ${MASTER_IP}
+        {{MASTER_IP}}
     }
 
     authentication {
         auth_type PASS
-        auth_pass ${VRRP_AUTH_PASS}
+        auth_pass {{VRRP_AUTH_PASS}}
     }
 
     virtual_ipaddress {
-        ${VIP}/24 dev ${BACKUP_IFACE}
+        {{VIP}}/{{VIP_PREFIX}} dev {{BACKUP_IFACE}}
     }
 
     track_script {
