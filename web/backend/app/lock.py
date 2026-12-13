@@ -1,0 +1,95 @@
+"""Cross-process kernel flock and persistent operation state store."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+class ClusterLockBusyError(RuntimeError):
+    """Raised when the shared cluster-op.lock is held by another process (Web or CLI)."""
+
+
+class ClusterFlock:
+    """OS-native non-blocking fcntl.flock on a fixed inode (NEVER unlinks/recreates)."""
+
+    def __init__(self, lock_path: str | Path) -> None:
+        self.lock_path = Path(lock_path)
+        self._fd: int | None = None
+
+    def try_acquire(self) -> bool:
+        if self._fd is not None:
+            return True
+        # Open existing file without unlinking; create only if missing (e.g., dev/test tmpdir)
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.lock_path), os.O_RDWR | os.O_CREAT, 0o660)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return False
+        except Exception:
+            os.close(fd)
+            raise
+        self._fd = fd
+        return True
+
+    def acquire_or_raise(self) -> None:
+        if not self.try_acquire():
+            raise ClusterLockBusyError(
+                f"Cluster operation lock {self.lock_path} is currently held by another operation"
+            )
+
+    def release(self) -> None:
+        if self._fd is not None:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._fd)
+                self._fd = None
+
+    @property
+    def is_held(self) -> bool:
+        return self._fd is not None
+
+
+class OpStateStore:
+    """Small persistent JSON store surviving process and full-host reboot.
+
+    Tracks the latest/active operation so startup reconciliation can detect
+    interrupted operations and enter `reconciled_unknown` until live dual-node
+    probes confirm a clean cluster state.
+    """
+
+    def __init__(self, state_path: str | Path) -> None:
+        self.state_path = Path(state_path)
+
+    def load(self) -> dict[str, Any] | None:
+        if not self.state_path.is_file():
+            return None
+        try:
+            return json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {
+                "op_id": "corrupted",
+                "action": "unknown",
+                "status": "reconciled_unknown",
+                "detail": "Persisted op_state.json unreadable on startup",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+
+    def save(self, record: dict[str, Any]) -> None:
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_path.with_suffix(".json.tmp")
+        data = json.dumps(record, ensure_ascii=False, indent=2) + "\n"
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, data.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(str(tmp), str(self.state_path))

@@ -77,9 +77,18 @@ fi
 
 LOCAL_LOCKDIR="/tmp/sync-mihomo-config.lock"
 LOCK_ACQUIRED=0
+REMOTE_LOCK_PID=""
+REMOTE_LOCK_IN_FD=""
 TMP_DIR="$(mktemp -d)"
 
 cleanup_local() {
+  if [ -n "$REMOTE_LOCK_IN_FD" ]; then
+    eval "exec ${REMOTE_LOCK_IN_FD}>&-" 2>/dev/null || true
+  fi
+  if [ -n "$REMOTE_LOCK_PID" ]; then
+    kill "$REMOTE_LOCK_PID" 2>/dev/null || true
+    wait "$REMOTE_LOCK_PID" 2>/dev/null || true
+  fi
   rm -rf "$TMP_DIR"
   if [ "$LOCK_ACQUIRED" -eq 1 ]; then
     rmdir "$LOCAL_LOCKDIR" 2>/dev/null || true
@@ -119,6 +128,74 @@ if [ "$MODE" = "dry-run" ]; then
 fi
 
 RELEASE_ID="$(date +%Y%m%d-%H%M%S)-$$"
+CLUSTER_LOCK_FILE="/var/lib/dual-siderouter/locks/cluster-op.lock"
+MAINTENANCE_SENTINEL="/var/lib/dual-siderouter/maintenance"
+WEB_OP_STATE_FILE="/var/lib/dual-siderouter/web-state/op_state.json"
+
+acquire_remote_cluster_lock() {
+  local fifo_in="${TMP_DIR}/lock_in.fifo"
+  local fifo_out="${TMP_DIR}/lock_out.fifo"
+  mkfifo "$fifo_in" "$fifo_out"
+
+  local remote_cmd
+  remote_cmd="LOCK_FILE='${CLUSTER_LOCK_FILE}'; SENTINEL='${MAINTENANCE_SENTINEL}'; OP_STATE='${WEB_OP_STATE_FILE}'; "
+  remote_cmd+='mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || true; [ -e "$LOCK_FILE" ] || : > "$LOCK_FILE"; '
+  remote_cmd+='exec 9>>"$LOCK_FILE"; '
+  remote_cmd+='if ! flock -x -n 9; then echo LOCK_BUSY; exit 10; fi; '
+  remote_cmd+='if [ -f "$SENTINEL" ]; then echo MAINTENANCE_ACTIVE; exit 11; fi; '
+  remote_cmd+='if [ -f "$OP_STATE" ] && command -v python3 >/dev/null 2>&1; then '
+  remote_cmd+='ST_RES="$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); s=str(d.get(\"status\",\"\")); print(\"BLOCKED:\"+s if s in (\"running\",\"in_progress\",\"reconciled_unknown\",\"entering_maintenance\",\"recovering\") else \"OK\")" "$OP_STATE" 2>/dev/null || echo UNREADABLE)"; '
+  remote_cmd+='if [ "$ST_RES" != "OK" ]; then echo "WEB_OP_BLOCKED:${ST_RES}"; exit 12; fi; fi; '
+  remote_cmd+='echo LOCK_ACQUIRED; IFS= read -r _unused || true; exit 0'
+
+  # Background keepalive SSH process holding exclusive flock on Ubuntu host
+  ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+    "$MASTER_SSH" "$remote_cmd" < "$fifo_in" > "$fifo_out" 2>&1 &
+  REMOTE_LOCK_PID=$!
+
+  # Open write-end of fifo_in so remote `read` blocks until cleanup_local closes it
+  exec 8>"$fifo_in"
+  REMOTE_LOCK_IN_FD=8
+
+  # Bounded wait for explicit LOCK_ACQUIRED confirmation (never assume spawn == locked!)
+  local line=""
+  if ! IFS= read -r -t 20 line < "$fifo_out"; then
+    echo "ERROR: timed out waiting for remote cluster lock confirmation on ${MASTER_SSH}; aborting!" >&2
+    return 1
+  fi
+  line="$(printf '%s' "$line" | tr -d '\r\n')"
+  case "$line" in
+    LOCK_ACQUIRED)
+      echo "[lock] Remote cluster flock acquired on ${MASTER_SSH} (${CLUSTER_LOCK_FILE})"
+      return 0
+      ;;
+    LOCK_BUSY)
+      echo "ERROR: remote cluster lock ${CLUSTER_LOCK_FILE} is held by another operation (Web or CLI); aborting!" >&2
+      return 1
+      ;;
+    MAINTENANCE_ACTIVE)
+      echo "ERROR: maintenance sentinel ${MAINTENANCE_SENTINEL} is active; exit maintenance mode before rolling sync!" >&2
+      return 1
+      ;;
+    WEB_OP_BLOCKED:*)
+      echo "ERROR: Web operation state blocks sync (${line}); reconcile/complete Web op first!" >&2
+      return 1
+      ;;
+    *)
+      echo "ERROR: unexpected remote lock response: '${line}'; aborting!" >&2
+      return 1
+      ;;
+  esac
+}
+
+verify_remote_lock_alive() {
+  local phase="$1"
+  if [ -z "$REMOTE_LOCK_PID" ] || ! kill -0 "$REMOTE_LOCK_PID" 2>/dev/null; then
+    echo "ERROR: STATE_UNCERTAIN — remote cluster lock channel died before ${phase}; stopping subsequent deploys!" >&2
+    return 1
+  fi
+  return 0
+}
 
 probe_node_vip() {
   local host="$1"
@@ -429,6 +506,8 @@ deploy_node() {
   fi
 }
 
+acquire_remote_cluster_lock
+
 ACTIVE_HOLDER="$(detect_vip_holder)"
 if [ "$ACTIVE_HOLDER" = "MASTER" ]; then
   STANDBY_NODE="BACKUP"
@@ -437,8 +516,10 @@ else
 fi
 echo "[rolling] Live VIP ${VIP} uniquely held by ${ACTIVE_HOLDER}; deploying standby ${STANDBY_NODE} FIRST..."
 
+verify_remote_lock_alive "standby (${STANDBY_NODE}) deploy"
 deploy_node "$STANDBY_NODE"
 
+verify_remote_lock_alive "post-standby VIP recheck"
 RECHECK_HOLDER="$(detect_vip_holder)"
 if [ "$RECHECK_HOLDER" != "$ACTIVE_HOLDER" ]; then
   echo "ERROR: VIP holder changed during standby deploy (was=${ACTIVE_HOLDER}, now=${RECHECK_HOLDER}); aborting before active holder!" >&2
@@ -446,8 +527,10 @@ if [ "$RECHECK_HOLDER" != "$ACTIVE_HOLDER" ]; then
 fi
 echo "[rolling] VIP still uniquely held by ${ACTIVE_HOLDER}; proceeding to active holder..."
 
+verify_remote_lock_alive "active (${ACTIVE_HOLDER}) deploy"
 deploy_node "$ACTIVE_HOLDER"
 
+verify_remote_lock_alive "final VIP check"
 FINAL_HOLDER="$(detect_vip_holder)" || {
   echo "ERROR: STATE_UNCERTAIN — final post-MASTER VIP probe failed!" >&2
   exit 1

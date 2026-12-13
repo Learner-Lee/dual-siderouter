@@ -1,0 +1,16 @@
+# Deployed to /etc/sudoers.d/dsr-web (root:root 0440)
+# Grants non-root `dsr-web` ONLY fixed single-argument subcommands on /usr/local/bin/dsr-web-helper.
+Defaults:dsr-web !requiretty, secure_path="/usr/sbin:/usr/bin:/sbin:/bin"
+
+dsr-web ALL=(root) NOPASSWD: \
+  /usr/local/bin/dsr-web-helper status-local, \
+  /usr/local/bin/dsr-web-helper health-check-verbose, \
+  /usr/local/bin/dsr-web-helper logs-keepalived, \
+  /usr/local/bin/dsr-web-helper logs-mihomo, \
+  /usr/local/bin/dsr-web-helper logs-mosdns, \
+  /usr/local/bin/dsr-web-helper logs-nftables, \
+  /usr/local/bin/dsr-web-helper restart-mihomo, \
+  /usr/local/bin/dsr-web-helper restart-mosdns, \
+  /usr/local/bin/dsr-web-helper restart-nftables, \
+  /usr/local/bin/dsr-web-helper maintenance-enter, \
+  /usr/local/bin/dsr-web-helper maintenance-exit

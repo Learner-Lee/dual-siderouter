@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# dual-siderouter Privileged Root Helper (/usr/local/bin/dsr-web-helper)
+# Owned root:root 0755; invoked by non-root `dsr-web` via exact sudoers whitelist.
+#
+# Security guarantees:
+# - Strictly enforces `[ "$#" -eq 1 ]` and fixed `case "$1"` subcommands ONLY.
+# - Resets PATH and IFS; never accepts free-form arguments, paths, or service names.
+# - Reads Mihomo secret ONLY inside this root helper and outputs redacted JSON summary
+#   so `dsr-web` NEVER sees the Mihomo API secret.
+# - Logs every mutating action to syslog/journald via `logger -t dsr-web-helper`.
+# ==============================================================================
+set -euo pipefail
+
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+IFS=$' \t\n'
+
+if [ "$#" -ne 1 ]; then
+  echo "ERROR: exactly 1 fixed subcommand argument required" >&2
+  exit 64
+fi
+
+CMD="$1"
+MASTER_IFACE="{{MASTER_IFACE}}"
+VIP="{{VIP}}"
+SENTINEL="/var/lib/dual-siderouter/maintenance"
+
+audit_log() {
+  if command -v logger >/dev/null 2>&1; then
+    logger -t dsr-web-helper -- "$1" 2>/dev/null || true
+  fi
+}
+
+case "$CMD" in
+  status-local)
+    python3 - "$MASTER_IFACE" "$VIP" "$SENTINEL" <<'PYSTATUS'
+import json, os, subprocess, sys, urllib.request
+from datetime import datetime, timezone
+
+iface, vip, sentinel = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def run(cmd):
+    try:
+        r = subprocess.run(cmd, text=True, capture_output=True, timeout=3)
+        return r.returncode, r.stdout.strip()
+    except Exception:
+        return 1, ""
+
+rc, ip_out = run(["ip", "-4", "addr", "show", "dev", iface])
+vip_held = (rc == 0) and (f"inet {vip}/" in ip_out)
+
+services = {}
+for svc in ("mihomo", "mosdns", "keepalived", "mihomo-nftables", "mihomo-tproxy-route"):
+    _, st = run(["systemctl", "is-active", svc])
+    services[svc] = st or "unknown"
+
+chk_rc, _ = run(["/usr/local/bin/chk_side_router.sh"])
+healthy = (chk_rc == 0)
+
+# Query local Mihomo API with root-only secret; emit ONLY redacted proxy summary
+mihomo_summary = None
+try:
+    import yaml
+    with open("/etc/mihomo/config.yaml", "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f) or {}
+    secret = str(cfg.get("secret", ""))
+    listen = str(cfg.get("external-controller", "127.0.0.1:9090"))
+    port = listen.rsplit(":", 1)[-1] if ":" in listen else "9090"
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/proxies",
+        headers={"Authorization": f"Bearer {secret}"} if secret else {},
+    )
+    with urllib.request.urlopen(req, timeout=2) as resp:
+        px = json.loads(resp.read().decode("utf-8")).get("proxies", {})
+    groups = []
+    nodes = []
+    for name, info in px.items():
+        ptype = info.get("type", "")
+        if ptype in ("Selector", "Fallback", "URLTest"):
+            groups.append({"name": name, "type": ptype, "now": info.get("now"), "alive": bool(info.get("alive", False))})
+        elif ptype not in ("Direct", "Reject", "RejectDrop", "Compatible", "Pass"):
+            hist = info.get("history") or []
+            delay = hist[-1].get("delay") if hist else None
+            nodes.append({"name": name, "type": ptype, "alive": bool(info.get("alive", False)), "delay_ms": delay})
+    mihomo_summary = {"groups": groups, "nodes": nodes}
+except Exception:
+    mihomo_summary = None
+
+conntrack = None
+try:
+    with open("/proc/sys/net/netfilter/nf_conntrack_count") as f:
+        conntrack = int(f.read().strip())
+except Exception:
+    pass
+
+print(json.dumps({
+    "node": "ubuntu",
+    "vip_held": vip_held,
+    "healthy": healthy,
+    "maintenance_sentinel": os.path.isfile(sentinel),
+    "services": services,
+    "mihomo": mihomo_summary,
+    "conntrack": conntrack,
+    "sampled_at": datetime.now(timezone.utc).isoformat(),
+}, ensure_ascii=False))
+PYSTATUS
+    ;;
+
+  health-check-verbose)
+    /usr/local/bin/chk_side_router.sh --verbose
+    ;;
+
+  logs-keepalived)
+    journalctl -u keepalived -n 200 --no-pager
+    ;;
+
+  logs-mihomo)
+    journalctl -u mihomo -n 200 --no-pager
+    ;;
+
+  logs-mosdns)
+    if [ -f /var/log/mosdns.log ]; then
+      tail -n 200 /var/log/mosdns.log
+    else
+      journalctl -u mosdns -n 200 --no-pager
+    fi
+    ;;
+
+  logs-nftables)
+    journalctl -u mihomo-nftables -n 200 --no-pager
+    ;;
+
+  restart-mihomo)
+    audit_log "action=restart-mihomo"
+    systemctl restart mihomo
+    ;;
+
+  restart-mosdns)
+    audit_log "action=restart-mosdns"
+    systemctl restart mosdns
+    ;;
+
+  restart-nftables)
+    audit_log "action=restart-nftables"
+    systemctl restart mihomo-nftables
+    ;;
+
+  maintenance-enter)
+    audit_log "action=maintenance-enter"
+    install -d -o root -g root -m 0755 /var/lib/dual-siderouter
+    tmp_s="/var/lib/dual-siderouter/.maintenance.tmp.$$"
+    printf 'entered_at=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$tmp_s"
+    chmod 0644 "$tmp_s"
+    mv "$tmp_s" "$SENTINEL"
+    ;;
+
+  maintenance-exit)
+    audit_log "action=maintenance-exit"
+    rm -f "$SENTINEL"
+    ;;
+
+  *)
+    echo "ERROR: unsupported subcommand: $CMD" >&2
+    exit 64
+    ;;
+esac

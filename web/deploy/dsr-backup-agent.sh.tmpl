@@ -1,0 +1,68 @@
+#!/bin/sh
+# ==============================================================================
+# OpenWrt Backup Forced-Command SSH Agent (/usr/local/bin/dsr-backup-agent.sh)
+# Bound in /etc/dropbear/authorized_keys with:
+#   command="/usr/local/bin/dsr-backup-agent.sh",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty
+# ==============================================================================
+set -eu
+
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+BACKUP_IFACE="{{BACKUP_IFACE}}"
+VIP="{{VIP}}"
+
+case "${SSH_ORIGINAL_COMMAND:-}" in
+  status)
+    VIP_HELD=0
+    if ip -4 addr show dev "$BACKUP_IFACE" 2>/dev/null | grep -Fq "inet ${VIP}/"; then
+      VIP_HELD=1
+    fi
+    HEALTHY=0
+    if /usr/local/bin/chk_side_router.sh >/dev/null 2>&1; then
+      HEALTHY=1
+    fi
+    KA_UP=0
+    pidof keepalived >/dev/null 2>&1 && KA_UP=1
+    OC_UP=0
+    pidof clash_meta >/dev/null 2>&1 && OC_UP=1
+    MOS_UP=0
+    pidof mosdns >/dev/null 2>&1 && MOS_UP=1
+    printf '{"node":"openwrt","vip_held":%s,"healthy":%s,"services":{"keepalived":"%s","openclash":"%s","mosdns":"%s"}}\n' \
+      "$([ "$VIP_HELD" -eq 1 ] && echo true || echo false)" \
+      "$([ "$HEALTHY" -eq 1 ] && echo true || echo false)" \
+      "$([ "$KA_UP" -eq 1 ] && echo active || echo inactive)" \
+      "$([ "$OC_UP" -eq 1 ] && echo active || echo inactive)" \
+      "$([ "$MOS_UP" -eq 1 ] && echo active || echo inactive)"
+    ;;
+  health)
+    /usr/local/bin/chk_side_router.sh --verbose
+    ;;
+  logs-keepalived)
+    logread | grep -i keepalived | tail -n 200
+    ;;
+  logs-openclash)
+    if [ -f /tmp/openclash.log ]; then
+      tail -n 200 /tmp/openclash.log
+    else
+      logread | grep -i openclash | tail -n 200
+    fi
+    ;;
+  logs-mosdns)
+    if [ -f /var/log/mosdns.log ]; then
+      tail -n 200 /var/log/mosdns.log
+    else
+      logread | grep -i mosdns | tail -n 200
+    fi
+    ;;
+  restart-openclash)
+    logger -t dsr-backup-agent "action=restart-openclash" 2>/dev/null || true
+    /etc/init.d/openclash restart
+    ;;
+  restart-mosdns)
+    logger -t dsr-backup-agent "action=restart-mosdns" 2>/dev/null || true
+    /etc/init.d/mosdns restart
+    ;;
+  *)
+    echo "ERROR: command rejected by dsr-backup-agent" >&2
+    exit 64
+    ;;
+esac

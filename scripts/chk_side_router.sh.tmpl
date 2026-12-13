@@ -1,21 +1,52 @@
 #!/bin/sh
 # ==============================================================================
-# dual-siderouter Local + L2 Health Check Script (Keepalived vrrp_script)
-# Zero public IP dependencies — completes in ~50-80ms locally!
+# dual-siderouter Local + L2 Health Check Script
+# Always reports TRUE runtime health ONLY (never reads maintenance sentinel!).
+# Supports optional `--verbose` flag emitting itemized `CHECK_<NAME>=PASS|FAIL`.
 # Role is baked at deploy time: NODE_ROLE="{{DSR_NODE_ROLE}}"
 # ==============================================================================
-set -e
+set -u
+
+VERBOSE=0
+if [ "${1:-}" = "--verbose" ]; then
+  VERBOSE=1
+fi
 
 NODE_ROLE="{{DSR_NODE_ROLE}}"
 MAIN_ROUTER_IP="{{MAIN_ROUTER_IP}}"
 VIP="{{VIP}}"
 HEALTH_PROBE_DOMAIN="{{HEALTH_PROBE_DOMAIN}}"
 
-# 1. Default route must still point via Main Router
-ip route show default 2>/dev/null | grep -Fq "via ${MAIN_ROUTER_IP}" || exit 1
+FAIL=0
 
-# 2. L2/L3 reachability to Main Router (detects unplugged cable / NIC hang)
-ping -c 1 -W 1 "${MAIN_ROUTER_IP}" >/dev/null 2>&1
+report_check() {
+  local_name="$1"
+  local_ok="$2"
+  if [ "$local_ok" -eq 1 ]; then
+    [ "$VERBOSE" -eq 1 ] && echo "CHECK_${local_name}=PASS"
+  else
+    FAIL=1
+    if [ "$VERBOSE" -eq 1 ]; then
+      echo "CHECK_${local_name}=FAIL"
+    else
+      exit 1
+    fi
+  fi
+}
+
+# 1. Default route must still point via Main Router
+if ip route show default 2>/dev/null | grep -Fq "via ${MAIN_ROUTER_IP}"; then
+  report_check "DEFAULT_ROUTE" 1
+else
+  report_check "DEFAULT_ROUTE" 0
+fi
+
+# 2. L2/L3 reachability to Main Router
+if ping -c 1 -W 1 "${MAIN_ROUTER_IP}" >/dev/null 2>&1; then
+  report_check "MAIN_ROUTER_PING" 1
+else
+  report_check "MAIN_ROUTER_PING" 0
+fi
 
 # 3. Local DNS chain check (MosDNS :53 must answer HEALTH_PROBE_DOMAIN -> VIP)
 if command -v dig >/dev/null 2>&1; then
@@ -23,23 +54,43 @@ if command -v dig >/dev/null 2>&1; then
 else
   ANS="$(nslookup "${HEALTH_PROBE_DOMAIN}" 127.0.0.1 2>/dev/null | awk '/^Address/ && !/127\.0\.0\.1/ {print $NF; exit}')"
 fi
-[ "${ANS}" = "${VIP}" ] || exit 1
+if [ "${ANS}" = "${VIP}" ]; then
+  report_check "LOCAL_DNS" 1
+else
+  report_check "LOCAL_DNS" 0
+fi
 
 # 4. Local Mihomo / OpenClash control API check (HTTP 200 or 401 = alive)
 CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 http://127.0.0.1:9090/version 2>/dev/null || echo 000)"
 case "${CODE}" in
-  200|401) ;;
-  *) exit 1 ;;
+  200|401) report_check "MIHOMO_API" 1 ;;
+  *)       report_check "MIHOMO_API" 0 ;;
 esac
 
 # 5. Kernel IPv4 forwarding must be enabled on BOTH nodes
-[ -f /proc/sys/net/ipv4/ip_forward ] && [ "$(cat /proc/sys/net/ipv4/ip_forward)" = "1" ] || exit 1
-
-# 6. Master-only mandatory data-plane checks (FAIL if nftables tables or :7892 listener missing!)
-if [ "${NODE_ROLE}" = "master" ]; then
-  nft list table ip mihomo_nat >/dev/null 2>&1 || exit 1
-  nft list table ip mihomo >/dev/null 2>&1 || exit 1
-  ss -lnt 2>/dev/null | grep -q ':7892 ' || exit 1
+if [ -f /proc/sys/net/ipv4/ip_forward ] && [ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" = "1" ]; then
+  report_check "IP_FORWARD" 1
+else
+  report_check "IP_FORWARD" 0
 fi
 
-exit 0
+# 6. Master-only mandatory data-plane checks
+if [ "${NODE_ROLE}" = "master" ]; then
+  if nft list table ip mihomo_nat >/dev/null 2>&1; then
+    report_check "NFT_MIHOMO_NAT" 1
+  else
+    report_check "NFT_MIHOMO_NAT" 0
+  fi
+  if nft list table ip mihomo >/dev/null 2>&1; then
+    report_check "NFT_MIHOMO" 1
+  else
+    report_check "NFT_MIHOMO" 0
+  fi
+  if ss -lnt 2>/dev/null | grep -q ':7892 '; then
+    report_check "REDIR_7892" 1
+  else
+    report_check "REDIR_7892" 0
+  fi
+fi
+
+exit "$FAIL"

@@ -1,6 +1,7 @@
 # Keepalived Master Node Config (Ubuntu)
 # Both nodes start in `state BACKUP` to prevent split-brain on cold boot.
-# Master wins after preempt_delay once its local health check passes.
+# `init_fail` ensures Master starts demoted (priority - 60) if maintenance sentinel
+# exists during a cold reboot, preventing brief VIP preemption.
 
 global_defs {
     router_id SIDEROUTER_MASTER
@@ -8,13 +9,14 @@ global_defs {
     script_user root
 }
 
-vrrp_script chk_side_router {
-    script "/usr/local/bin/chk_side_router.sh"
+vrrp_script chk_router {
+    script "/usr/local/bin/chk_keepalived_master.sh"
     interval 2
     timeout 2
     fall 3
     rise 2
     weight -60
+    init_fail
 }
 
 vrrp_instance VI_SIDEROUTER {
@@ -41,6 +43,6 @@ vrrp_instance VI_SIDEROUTER {
     }
 
     track_script {
-        chk_side_router
+        chk_router
     }
 }

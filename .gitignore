@@ -11,5 +11,11 @@ backups/
 *.bak
 *.tmp
 .DS_Store
+
+# Python & Node build/test artifacts
+.venv/
 __pycache__/
+.pytest_cache/
 *.pyc
+node_modules/
+web/frontend/dist/

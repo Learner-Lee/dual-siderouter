@@ -168,7 +168,8 @@ try:
     check(seq_execs.index("$local_hosts") < seq_execs.index("$lazy_cache"),
           "mosdns local_hosts must run before lazy_cache")
 
-    check("10.20.1.2/23 dev ens18" in ka_m, "master keepalived missing /23 VIP_PREFIX or ens18")
+    check("10.20.1.2/23 dev ens18" in ka_m and "chk_keepalived_master.sh" in ka_m and "init_fail" in ka_m,
+          "master keepalived missing /23 VIP_PREFIX, ens18, chk_keepalived_master.sh, or init_fail")
     check("10.20.1.2/23 dev br-lan" in ka_b, "backup keepalived missing /23 VIP_PREFIX or br-lan")
     check("elements = {  }" not in nft_txt and "elements = {}" not in nft_txt, "empty elements block leaked into nft.conf")
     check("tproxy to :7895 accept" in nft_txt and "tproxy ip to 127.0.0.1:7895" not in nft_txt, "nftables TPROXY syntax incorrect")
@@ -213,7 +214,10 @@ try:
     mkstub(f"{sim_chk_bin}/nft", 'exit 0')
     r_m_ok = run([chk_m_test], env=chk_env)
     check(r_m_ok.returncode == 0, f"master chk_side_router.sh should pass when nft tables exist: {r_m_ok.stderr}")
-    print("[PASS] Role-baked chk_side_router.sh enforces mandatory nftables check on master only")
+    r_m_verb = run([chk_m_test, "--verbose"], env=chk_env)
+    check(r_m_verb.returncode == 0 and "CHECK_DEFAULT_ROUTE=PASS" in r_m_verb.stdout and "CHECK_NFT_MIHOMO_NAT=PASS" in r_m_verb.stdout,
+          f"chk_side_router.sh --verbose failed: {r_m_verb.stdout}")
+    print("[PASS] Role-baked chk_side_router.sh enforces mandatory nftables check on master only & --verbose works")
 
     # -------------------------------------------------------------------------
     # 4d. Mixed IPv4 + IPv6 CN CIDR filter test (extracted from setup-master-ubuntu.sh)
@@ -270,7 +274,7 @@ try:
     print("[PASS] Strict PyYAML UniqueKeyLoader secret round-trip & invalid-input rejection")
 
     # -------------------------------------------------------------------------
-    # 4f. Mock-SSH VIP detection, rolling order, split-brain/error abort & STATE_UNCERTAIN
+    # 4f. Mock-SSH shared cluster lock, VIP detection, rolling order & STATE_UNCERTAIN
     # -------------------------------------------------------------------------
     mock_bin = os.path.join(tmp, "mock_bin")
     os.makedirs(mock_bin)
@@ -288,6 +292,22 @@ try:
             st_path = os.environ["MOCK_SSH_STATE"]
             st = json.load(open(st_path))
             node = "MASTER" if "10.20.0.210" in host else "BACKUP"
+            if "cluster-op.lock" in cmd:
+                mode = st.get("lock_mode", "OK")
+                if mode == "BUSY":
+                    sys.stdout.write("LOCK_BUSY\\n")
+                    sys.stdout.flush()
+                    sys.exit(10)
+                if mode == "MAINT":
+                    sys.stdout.write("MAINTENANCE_ACTIVE\\n")
+                    sys.stdout.flush()
+                    sys.exit(11)
+                sys.stdout.write("LOCK_ACQUIRED\\n")
+                sys.stdout.flush()
+                if mode == "DROP_IMMEDIATELY":
+                    sys.exit(1)
+                _ = sys.stdin.readline()
+                sys.exit(0)
             if "ip -4 addr show" in cmd:
                 idx = st["idx"][node]
                 st["idx"][node] = idx + 1
@@ -306,9 +326,9 @@ try:
         """))
     os.chmod(mock_ssh, 0o755)
 
-    def run_mock(p_m, p_b):
+    def run_mock(p_m, p_b, lock_mode="OK"):
         st_path = os.path.join(tmp, "st.json")
-        json.dump({"probes": {"MASTER": p_m, "BACKUP": p_b}, "idx": {"MASTER": 0, "BACKUP": 0}, "log": []}, open(st_path, "w"))
+        json.dump({"probes": {"MASTER": p_m, "BACKUP": p_b}, "idx": {"MASTER": 0, "BACKUP": 0}, "log": [], "lock_mode": lock_mode}, open(st_path, "w"))
         env = dict(os.environ, PATH=mock_bin + ":" + os.environ["PATH"], MOCK_SSH_STATE=st_path, DSR_ENV_FILE=custom_env)
         r = run([sync_script, "--apply"], env=env)
         deploys = [x.split(":")[1] for x in json.load(open(st_path))["log"] if x.startswith("DEPLOY:")]
@@ -316,6 +336,15 @@ try:
 
     r, d = run_mock(["HAS_VIP", "HAS_VIP", "HAS_VIP"], ["NO_VIP", "NO_VIP", "NO_VIP"])
     check(r.returncode == 0 and d == ["BACKUP", "MASTER"], f"normal rolling failed: {r.stderr} {d}")
+
+    r, d = run_mock(["HAS_VIP"], ["NO_VIP"], lock_mode="BUSY")
+    check(r.returncode != 0 and d == [] and "held by another operation" in r.stderr, f"LOCK_BUSY not rejected: {r.stderr}")
+
+    r, d = run_mock(["HAS_VIP"], ["NO_VIP"], lock_mode="MAINT")
+    check(r.returncode != 0 and d == [] and "maintenance sentinel" in r.stderr, f"MAINTENANCE_ACTIVE not rejected: {r.stderr}")
+
+    r, d = run_mock(["HAS_VIP", "HAS_VIP"], ["NO_VIP", "NO_VIP"], lock_mode="DROP_IMMEDIATELY")
+    check(r.returncode != 0 and d == [] and "STATE_UNCERTAIN" in r.stderr, f"Lock channel drop did not trigger STATE_UNCERTAIN: {r.stderr}")
 
     r, d = run_mock(["HAS_VIP"], ["HAS_VIP"])
     check(r.returncode != 0 and d == [] and "SPLIT-BRAIN" in r.stderr, "split-brain not aborted")
@@ -328,7 +357,7 @@ try:
 
     r, d = run_mock(["HAS_VIP", "HAS_VIP", "NO_VIP"], ["NO_VIP", "NO_VIP", "HAS_VIP"])
     check(r.returncode != 0 and d == ["BACKUP", "MASTER"] and "STATE_UNCERTAIN" in r.stderr, "final role flip did not report STATE_UNCERTAIN")
-    print("[PASS] Mock-SSH VIP detection, rolling order, split-brain/error abort & STATE_UNCERTAIN")
+    print("[PASS] Mock-SSH shared flock, maintenance rejection, lock-drop STATE_UNCERTAIN, VIP & rolling order")
 
     # -------------------------------------------------------------------------
     # 4g. Actual offline Master rollback simulation (health fail -> MASTER_ROLLBACK_OK / FAILED)

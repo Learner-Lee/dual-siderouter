@@ -1,0 +1,30 @@
+#!/bin/sh
+# ==============================================================================
+# Asuswrt-Merlin Strictly Read-Only SSH Agent (/jffs/scripts/dsr-merlin-ro.sh)
+# Completely ignores $SSH_ORIGINAL_COMMAND and performs ZERO write operations.
+# Bound in Dropbear authorized_keys with:
+#   command="/jffs/scripts/dsr-merlin-ro.sh",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty
+# ==============================================================================
+set -u
+
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+VIP="{{VIP}}"
+
+DNS_UPSTREAM=""
+if [ -f /tmp/lan-dns-upstream/servers ]; then
+  DNS_UPSTREAM="$(head -n 1 /tmp/lan-dns-upstream/servers 2>/dev/null | tr -d '\r\n')"
+fi
+
+VIP_ARP="$(arp -n 2>/dev/null | grep "(${VIP})" | head -n 1 | awk '{print $4}' || true)"
+DHCP_GW="$(nvram get dhcp_gateway_x 2>/dev/null || true)"
+DHCP_DNS="$(nvram get dhcp_dns1_x 2>/dev/null || true)"
+LAN_CLIENTS=0
+if [ -f /var/lib/misc/dnsmasq.leases ]; then
+  LAN_CLIENTS="$(wc -l < /var/lib/misc/dnsmasq.leases 2>/dev/null | tr -d ' ')"
+fi
+
+printf 'DNS_UPSTREAM=%s\n' "$DNS_UPSTREAM"
+printf 'VIP_ARP=%s\n' "$VIP_ARP"
+printf 'DHCP_GW=%s\n' "$DHCP_GW"
+printf 'DHCP_DNS=%s\n' "$DHCP_DNS"
+printf 'LAN_CLIENTS=%s\n' "$LAN_CLIENTS"

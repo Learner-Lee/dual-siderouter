@@ -79,6 +79,7 @@ render_template "${DSR_REPO_ROOT}/configs/mosdns.yaml.tmpl" "${TMP_DIR}/mosdns.y
 render_template "${DSR_REPO_ROOT}/configs/nftables.conf.tmpl" "${TMP_DIR}/nftables-mihomo.conf"
 render_template "${DSR_REPO_ROOT}/configs/keepalived/master.conf.tmpl" "${TMP_DIR}/keepalived.conf"
 DSR_NODE_ROLE="master" render_template "${DSR_REPO_ROOT}/scripts/chk_side_router.sh.tmpl" "${TMP_DIR}/chk_side_router.sh"
+render_template "${DSR_REPO_ROOT}/scripts/chk_keepalived_master.sh.tmpl" "${TMP_DIR}/chk_keepalived_master.sh"
 render_template "${DSR_REPO_ROOT}/scripts/ha-status.sh.tmpl" "${TMP_DIR}/ha-status.sh"
 cp "${DSR_REPO_ROOT}/configs/sysctl-side-router.conf" "${TMP_DIR}/99-side-router.conf"
 
@@ -101,7 +102,7 @@ RELEASE_ID="$(date +%Y%m%d-%H%M%S)-$$"
 TAR_PATH="${TMP_DIR}/master-bundle.tar.gz"
 tar -C "${TMP_DIR}" -czf "${TAR_PATH}" \
   mihomo_candidate.yaml mosdns.yaml nftables-mihomo.conf keepalived.conf \
-  chk_side_router.sh ha-status.sh 99-side-router.conf
+  chk_side_router.sh chk_keepalived_master.sh ha-status.sh 99-side-router.conf
 
 {
   cat <<'REMOTE_HEAD'
@@ -392,11 +393,24 @@ RestartSec=2
 WantedBy=multi-user.target
 EOF
 
-# 10. Deploy remaining rendered configs & scripts
+# 10. Deploy remaining rendered configs & scripts + shared lockfile (never unlink/recreate existing lock inode)
 install -m 0644 "$RTMP/mosdns.yaml" /etc/mosdns/config.yaml
 install -m 0600 "$RTMP/keepalived.conf" /etc/keepalived/keepalived.conf
 install -m 0755 "$RTMP/chk_side_router.sh" /usr/local/bin/chk_side_router.sh
+install -m 0755 "$RTMP/chk_keepalived_master.sh" /usr/local/bin/chk_keepalived_master.sh
 install -m 0755 "$RTMP/ha-status.sh" /usr/local/bin/ha-status.sh
+
+LOCK_GRP="root"
+if getent group dsr-web >/dev/null 2>&1; then
+  LOCK_GRP="dsr-web"
+fi
+install -d -o root -g root -m 0755 /var/lib/dual-siderouter
+install -d -o root -g "$LOCK_GRP" -m 0750 /var/lib/dual-siderouter/locks
+if [ ! -e /var/lib/dual-siderouter/locks/cluster-op.lock ]; then
+  : > /var/lib/dual-siderouter/locks/cluster-op.lock
+fi
+chown "root:${LOCK_GRP}" /var/lib/dual-siderouter/locks/cluster-op.lock
+chmod 0660 /var/lib/dual-siderouter/locks/cluster-op.lock
 
 cat >/etc/logrotate.d/side-router <<'EOF'
 /var/log/mosdns.log {
