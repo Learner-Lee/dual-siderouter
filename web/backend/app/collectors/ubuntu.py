@@ -1,4 +1,4 @@
-"""Ubuntu Master local collector (invokes dsr-web-helper; never touches Mihomo secret)."""
+"""Ubuntu Master local collector (strict boolean parsing, force_fresh, MAC capture)."""
 
 from __future__ import annotations
 
@@ -10,12 +10,25 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ..config import WebSettings
-from ..redact import sanitize_logs
+from ..redact import redact_text, sanitize_logs
 from .runner import CommandRunner
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def parse_strict_bool(val: Any) -> bool | None:
+    """Parse boolean strictly: True/False or 'true'/'false' only; anything else -> None."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    return None
 
 
 @dataclass
@@ -25,6 +38,7 @@ class NodeSnapshot:
     vip_held: bool | None = None
     healthy: bool | None = None
     maintenance_sentinel: bool | None = None
+    mac: str | None = None
     services: dict[str, str] = field(default_factory=dict)
     mihomo: dict[str, Any] | None = None
     conntrack: int | None = None
@@ -42,6 +56,7 @@ class NodeSnapshot:
             "vip_held": self.vip_held,
             "healthy": self.healthy,
             "maintenance_sentinel": self.maintenance_sentinel,
+            "mac": self.mac,
             "services": self.services,
             "mihomo": self.mihomo,
             "conntrack": self.conntrack,
@@ -68,8 +83,10 @@ class UbuntuCollector:
             return ["sudo", "-n", self.settings.helper_path, subcmd]
         return [self.settings.helper_path, subcmd]
 
-    async def collect(self) -> NodeSnapshot:
-        """Single-flight coalesced status collection."""
+    async def collect(self, *, force_fresh: bool = False) -> NodeSnapshot:
+        """Coalesced status collection; `force_fresh=True` ALWAYS runs a brand-new probe."""
+        if force_fresh:
+            return await self._do_collect()
         if self._inflight is not None and not self._inflight.done():
             return await self._inflight
         self._inflight = asyncio.create_task(self._do_collect())
@@ -85,30 +102,33 @@ class UbuntuCollector:
         if res.returncode == 0 and res.stdout.strip():
             try:
                 data = json.loads(res.stdout)
+                vip_query_err = parse_strict_bool(data.get("vip_query_err")) is True
+                vip_val = None if vip_query_err else parse_strict_bool(data.get("vip_held"))
+                healthy_val = parse_strict_bool(data.get("healthy"))
+                sentinel_val = parse_strict_bool(data.get("maintenance_sentinel"))
+                mac_val = str(data.get("mac") or "").strip() or None
+                err_msg = "VIP interface query failed (vip_held=null)" if vip_query_err or vip_val is None else None
                 self._failures = 0
                 self.snapshot = NodeSnapshot(
                     node="ubuntu",
                     reachable=True,
-                    vip_held=bool(data.get("vip_held")) if data.get("vip_held") is not None else None,
-                    healthy=bool(data.get("healthy")) if data.get("healthy") is not None else None,
-                    maintenance_sentinel=(
-                        bool(data.get("maintenance_sentinel"))
-                        if data.get("maintenance_sentinel") is not None
-                        else None
-                    ),
+                    vip_held=vip_val,
+                    healthy=healthy_val,
+                    maintenance_sentinel=sentinel_val,
+                    mac=mac_val,
                     services=data.get("services") or {},
                     mihomo=data.get("mihomo"),
                     conntrack=data.get("conntrack"),
                     sampled_at=data.get("sampled_at") or now_iso,
                     sampled_mono=now_mono,
                     last_ok_at=now_iso,
-                    error=None,
+                    error=err_msg,
                 )
                 return self.snapshot
             except (json.JSONDecodeError, TypeError) as exc:
-                err = f"invalid helper JSON: {exc}"
+                err = redact_text(f"invalid helper JSON: {exc}")
         else:
-            err = res.stderr.strip() or f"helper exited with rc={res.returncode}"
+            err = redact_text(res.stderr.strip() or f"helper exited with rc={res.returncode}")
 
         self._failures += 1
         self.snapshot = NodeSnapshot(
@@ -117,6 +137,7 @@ class UbuntuCollector:
             vip_held=None,
             healthy=None,
             maintenance_sentinel=self.snapshot.maintenance_sentinel,
+            mac=self.snapshot.mac,
             services={},
             mihomo=None,
             conntrack=None,
@@ -138,7 +159,7 @@ class UbuntuCollector:
             "node": "ubuntu",
             "ok": res.returncode == 0,
             "checks": checks,
-            "error": None if res.returncode == 0 else (res.stderr.strip() or f"rc={res.returncode}"),
+            "error": None if res.returncode == 0 else redact_text(res.stderr.strip() or f"rc={res.returncode}"),
         }
 
     async def fetch_logs(self, service: str, lines: int = 50) -> list[str]:
@@ -162,12 +183,12 @@ class UbuntuCollector:
         if service not in allowed:
             raise ValueError(f"Unsupported ubuntu restart service: {service!r}")
         res = await self.runner.run(self._helper_argv(allowed[service]), timeout=15.0)
-        return res.returncode == 0, (res.stderr.strip() or res.stdout.strip())
+        return res.returncode == 0, redact_text(res.stderr.strip() or res.stdout.strip())
 
     async def maintenance_enter(self) -> tuple[bool, str]:
         res = await self.runner.run(self._helper_argv("maintenance-enter"), timeout=5.0)
-        return res.returncode == 0, (res.stderr.strip() or res.stdout.strip())
+        return res.returncode == 0, redact_text(res.stderr.strip() or res.stdout.strip())
 
     async def maintenance_exit(self) -> tuple[bool, str]:
         res = await self.runner.run(self._helper_argv("maintenance-exit"), timeout=5.0)
-        return res.returncode == 0, (res.stderr.strip() or res.stdout.strip())
+        return res.returncode == 0, redact_text(res.stderr.strip() or res.stdout.strip())

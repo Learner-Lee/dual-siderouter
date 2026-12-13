@@ -7,59 +7,91 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v1.0.0)"
+        description: "Build-only verification version tag (e.g. v1.0.0; does not publish release)"
         required: true
         default: "v1.0.0"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-release:
+  build-and-verify:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set version
+      - name: Validate version (strict semver, no shell interpolation)
         id: ver
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            VER="$INPUT_VERSION"
           else
-            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            VER="$REF_NAME"
           fi
+          if ! printf '%s' "$VER" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "ERROR: invalid semver version: $VER" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: "npm"
-          cache-dependency-path: web/frontend/package.json
+          cache-dependency-path: web/frontend/package-lock.json
 
-      - name: Install & build frontend
+      - name: Install (npm ci), typecheck & build
         working-directory: web/frontend
         env:
           FRONTEND_VERSION: ${{ steps.ver.outputs.version }}
           GITHUB_SHA: ${{ github.sha }}
         run: |
-          npm install
+          npm ci
           npm run typecheck
           npm run build
 
       - name: Package tarball + SHA-256 & verify via bundle_verify.py
+        env:
+          VER: ${{ steps.ver.outputs.version }}
         run: |
-          VER="${{ steps.ver.outputs.version }}"
           BUNDLE="dsr-web-frontend-${VER}.tar.gz"
           tar -C web/frontend/dist -czf "${BUNDLE}" .
           sha256sum "${BUNDLE}" > "${BUNDLE}.sha256"
           python3 web/deploy/bundle_verify.py \
             --bundle "${BUNDLE}" \
             --sha256-file "${BUNDLE}.sha256" \
+            --expected-version "${VER}" \
             --extract-to /tmp/verify-dist
 
+      - name: Upload verified bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-frontend-bundle
+          path: |
+            dsr-web-frontend-*.tar.gz
+            dsr-web-frontend-*.tar.gz.sha256
+
+  publish-release:
+    needs: build-and-verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: web-frontend-bundle
+
       - name: Publish to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |

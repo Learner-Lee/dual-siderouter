@@ -10,18 +10,21 @@ Group=dsr-web
 WorkingDirectory=/opt/dual-siderouter-web/backend
 Environment=DSR_WEB_ENV=/etc/dual-siderouter/web.env
 EnvironmentFile=/etc/dual-siderouter/web.env
-ExecStart=/opt/dual-siderouter-web/venv/bin/uvicorn app.main:create_app --factory --host ${WEB_BIND_HOST} --port ${WEB_PORT} --workers 1
+ExecStart=/opt/dual-siderouter-web/venv/bin/uvicorn app.main:create_app --factory --host ${WEB_BIND_HOST} --port ${WEB_PORT} --workers 1 --no-proxy-headers
 Restart=on-failure
 RestartSec=3
 
-# Hardening (NoNewPrivileges=no is required solely for exact sudoers dsr-web-helper invocation)
+# Hardening:
+# - NoNewPrivileges=no is required solely for exact sudoers dsr-web-helper invocation
+# - /var/lib/dual-siderouter/sentinel is root:root 0755 (Unix DAC blocks dsr-web,
+#   while root sudo dsr-web-helper can atomically write/delete maintenance sentinel)
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 NoNewPrivileges=no
 RuntimeDirectory=dual-siderouter-web
 RuntimeDirectoryMode=0700
-ReadWritePaths=/run/dual-siderouter-web /var/log/dual-siderouter-web /var/lib/dual-siderouter/locks /var/lib/dual-siderouter/web-state
+ReadWritePaths=/run/dual-siderouter-web /var/log/dual-siderouter-web /var/lib/dual-siderouter/locks /var/lib/dual-siderouter/web-state /var/lib/dual-siderouter/sentinel
 
 [Install]
 WantedBy=multi-user.target

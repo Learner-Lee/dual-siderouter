@@ -306,7 +306,28 @@ try:
                 sys.stdout.flush()
                 if mode == "DROP_IMMEDIATELY":
                     sys.exit(1)
-                _ = sys.stdin.readline()
+                pings = 0
+                while True:
+                    raw_line = sys.stdin.readline()
+                    if not raw_line:
+                        break
+                    w = raw_line.strip()
+                    if w == "PING":
+                        pings += 1
+                        if mode == "DROP_ON_SECOND_PING" and pings >= 2:
+                            cur_st = json.load(open(st_path))
+                            cur_st["op_state"] = "uncertain"
+                            json.dump(cur_st, open(st_path, "w"))
+                            sys.exit(1)
+                        sys.stdout.write("PONG\\n")
+                        sys.stdout.flush()
+                    elif w == "DONE":
+                        cur_st = json.load(open(st_path))
+                        cur_st["op_state"] = "completed"
+                        json.dump(cur_st, open(st_path, "w"))
+                        sys.stdout.write("DONE_OK\\n")
+                        sys.stdout.flush()
+                        break
                 sys.exit(0)
             if "ip -4 addr show" in cmd:
                 idx = st["idx"][node]
@@ -345,6 +366,9 @@ try:
 
     r, d = run_mock(["HAS_VIP", "HAS_VIP"], ["NO_VIP", "NO_VIP"], lock_mode="DROP_IMMEDIATELY")
     check(r.returncode != 0 and d == [] and "STATE_UNCERTAIN" in r.stderr, f"Lock channel drop did not trigger STATE_UNCERTAIN: {r.stderr}")
+
+    r, d = run_mock(["HAS_VIP", "HAS_VIP", "HAS_VIP"], ["NO_VIP", "NO_VIP", "NO_VIP"], lock_mode="DROP_ON_SECOND_PING")
+    check(r.returncode != 0 and d == ["BACKUP"] and "STATE_UNCERTAIN" in r.stderr, f"PING drop between nodes did not halt active deploy: {r.stderr} {d}")
 
     r, d = run_mock(["HAS_VIP"], ["HAS_VIP"])
     check(r.returncode != 0 and d == [] and "SPLIT-BRAIN" in r.stderr, "split-brain not aborted")

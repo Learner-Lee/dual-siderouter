@@ -104,6 +104,7 @@ def make_settings(tmp_path: Path, **overrides) -> WebSettings:
         web_password_hash=TEST_HASH,
         web_allowed_origins=frozenset({parse_origin_strict(VALID_ORIGIN)}),
         cluster_lock_path=str(tmp_path / "locks/cluster-op.lock"),
+        cluster_lock_auto_create=True,
         op_state_path=str(tmp_path / "web-state/op_state.json"),
         audit_log_path=str(tmp_path / "audit.jsonl"),
         frontend_dist_dir=str(tmp_path / "dist"),

@@ -11,6 +11,7 @@ import { api, ApiError, setCsrfToken } from './api';
 import { LoginView } from './components/LoginView';
 import { HealthCheckModal, LogDrawer, RestartModal } from './components/ModalsAndDrawers';
 import { TopologyCards } from './components/TopologyCards';
+import { computeUiSafety } from './safety';
 import type {
   ClusterState,
   ClusterStatusResponse,
@@ -42,9 +43,13 @@ export const App: React.FC = () => {
   const [cluster, setCluster] = useState<ClusterStatusResponse | null>(null);
   const [events, setEvents] = useState<EventsResponse | null>(null);
   const [activeTab, setActiveTab] = useState<'keepalived' | 'audit'>('keepalived');
+  const [eventsLoaded, setEventsLoaded] = useState(false);
 
   const [refreshing, setRefreshing] = useState(false);
   const [foregroundSyncing, setForegroundSyncing] = useState(false);
+  const [visibilityFailed, setVisibilityFailed] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [lastObservedAt, setLastObservedAt] = useState<string | null>(null);
   const [trackedOp, setTrackedOp] = useState<OperationRecord | null>(null);
   const [actionErr, setActionErr] = useState<string | null>(null);
 
@@ -55,21 +60,51 @@ export const App: React.FC = () => {
 
   const opPollRef = useRef<number | null>(null);
 
-  const fetchStatusAndEvents = useCallback(async (forcePostRefresh = false) => {
+  const fetchEventsOnly = useCallback(async () => {
     try {
-      const st = forcePostRefresh ? await api.clusterRefresh() : await api.clusterStatus();
-      setCluster(st);
-      if (st.active_operation) {
-        setTrackedOp(st.active_operation);
-      }
       const ev = await api.getEvents();
       setEvents(ev);
+      setEventsLoaded(true);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setAuthenticated(false);
+      } else {
+        setActionErr(err instanceof Error ? `事件加载失败：${err.message}` : '事件加载失败');
       }
     }
   }, []);
+
+  const fetchStatusOnly = useCallback(async (forcePostRefresh = false): Promise<boolean> => {
+    try {
+      const st = forcePostRefresh ? await api.clusterRefresh() : await api.clusterStatus();
+      setCluster(st);
+      setFetchError(null);
+      setVisibilityFailed(false);
+      setLastObservedAt(new Date().toLocaleTimeString());
+      if (st.active_operation) {
+        setTrackedOp(st.active_operation);
+      }
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthenticated(false);
+        return false;
+      }
+      setFetchError(err instanceof Error ? err.message : '无法连接控制面后端');
+      return false;
+    }
+  }, []);
+
+  const fetchStatusAndEvents = useCallback(
+    async (forcePostRefresh = false) => {
+      const ok = await fetchStatusOnly(forcePostRefresh);
+      if (ok && forcePostRefresh) {
+        await fetchEventsOnly();
+      }
+      return ok;
+    },
+    [fetchStatusOnly, fetchEventsOnly],
+  );
 
   // Initial session check
   useEffect(() => {
@@ -87,24 +122,24 @@ export const App: React.FC = () => {
     })();
   }, []);
 
-  // Periodic polling + iPhone Safari visibilitychange guard
+  // Periodic polling (status ONLY — never polls sudo journalctl /api/events every 5s!) + Safari visibilitychange guard
   useEffect(() => {
     if (!authenticated) return;
-    fetchStatusAndEvents(false);
+    fetchStatusOnly(false);
     const id = window.setInterval(() => {
       if (!document.hidden) {
-        fetchStatusAndEvents(false);
+        fetchStatusOnly(false);
       }
     }, 5000);
 
     const onVisibility = async () => {
       if (!document.hidden) {
-        // Hold write buttons disabled until fresh snapshot completes
         setForegroundSyncing(true);
-        try {
-          await fetchStatusAndEvents(false);
-        } finally {
-          setForegroundSyncing(false);
+        const ok = await fetchStatusOnly(false);
+        setForegroundSyncing(false);
+        if (!ok) {
+          // Keep write guard active until a subsequent fresh fetch succeeds!
+          setVisibilityFailed(true);
         }
       }
     };
@@ -113,7 +148,14 @@ export const App: React.FC = () => {
       window.clearInterval(id);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [authenticated, fetchStatusAndEvents]);
+  }, [authenticated, fetchStatusOnly]);
+
+  // Load events ONLY when user switches to/opens the events panel initially
+  useEffect(() => {
+    if (authenticated && !eventsLoaded) {
+      fetchEventsOnly();
+    }
+  }, [authenticated, activeTab, eventsLoaded, fetchEventsOnly]);
 
   // Poll active operation via GET /api/operations/{op_id}
   useEffect(() => {
@@ -225,27 +267,13 @@ export const App: React.FC = () => {
   }
 
   const stateMeta = cluster ? STATE_META[cluster.cluster_state] : STATE_META.unknown;
-  const writeDisabled =
-    !cluster ||
-    foregroundSyncing ||
-    cluster.reconciled_unknown ||
-    Boolean(cluster.active_operation) ||
-    cluster.cluster_state === 'split_brain' ||
-    cluster.cluster_state === 'unknown';
-
-  const canEnterMaintenance =
-    !writeDisabled &&
-    cluster != null &&
-    !cluster.maintenance.intent &&
-    cluster.nodes.openwrt.reachable &&
-    cluster.nodes.openwrt.healthy === true;
-
-  const canExitMaintenance =
-    cluster != null &&
-    !foregroundSyncing &&
-    !cluster.active_operation &&
-    cluster.cluster_state !== 'split_brain' &&
-    (cluster.maintenance.intent || cluster.cluster_state === 'recovery_unverified');
+  const safety = computeUiSafety({
+    cluster,
+    fetchError,
+    visibilityRefreshing: foregroundSyncing,
+    visibilityFailed,
+  });
+  const { writeDisabled, safeToMaintainUbuntu, canEnterMaintenance, canExitMaintenance, offlineOrStale } = safety;
 
   const freshestAge = cluster?.nodes.ubuntu.age_seconds;
 
@@ -295,6 +323,16 @@ export const App: React.FC = () => {
           </div>
         )}
 
+        {offlineOrStale && (
+          <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800 flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              状态连接异常或数据已过期（{fetchError || (visibilityFailed ? '回到前台刷新失败' : '节点数据过期')}
+              {lastObservedAt ? ` · 上次成功观测：${lastObservedAt}` : ''}）。已隐藏“可安全维护”提示并锁定全部写操作，请刷新确认后再操作。
+            </span>
+          </div>
+        )}
+
         {/* Maintenance / Transition / Error Banner */}
         {cluster &&
           (cluster.maintenance.intent ||
@@ -321,8 +359,10 @@ export const App: React.FC = () => {
                   <span>
                     {cluster.reconciled_unknown
                       ? '上次写操作在服务重启前未确认完成，已锁定冲突写操作，请点击「刷新」核验双机实测状态。'
-                      : cluster.cluster_state === 'maintenance_active'
+                      : safeToMaintainUbuntu
                         ? '维护模式生效中：VIP 已安全交接至 OpenWrt 备机，现在可放心维护或重启 Ubuntu。'
+                        : cluster.cluster_state === 'maintenance_active'
+                          ? '维护模式（当前状态未新鲜确认，请刷新后再操作 Ubuntu）。'
                         : cluster.cluster_state === 'maintenance_unverified'
                           ? '维护交接未确认：切勿下线或重启 Ubuntu！请检查 OpenWrt 健康或通过 SSH 手动恢复。'
                           : cluster.cluster_state === 'maintenance_emergency_takeover'

@@ -87,27 +87,27 @@ def test_bundle_verify_rejects_all_malicious_or_broken_bundles(tmp_path: Path):
     # 2. Path traversal ../evil
     tar_trav = _make_tar(tmp_path / "trav.tar.gz", _valid_entries() + [("../evil.txt", b"x", "file")])
     with pytest.raises(ValueError, match="Path traversal"):
-        verify_and_extract_bundle(tar_trav, tmp_path / "out2")
+        verify_and_extract_bundle(tar_trav, tmp_path / "out2", expected_sha256=sha256_file(tar_trav))
 
     # 3. Symlink attack
     tar_sym = _make_tar(tmp_path / "sym.tar.gz", _valid_entries() + [("assets/leak", None, "symlink")])
     with pytest.raises(ValueError, match="Symlink"):
-        verify_and_extract_bundle(tar_sym, tmp_path / "out3")
+        verify_and_extract_bundle(tar_sym, tmp_path / "out3", expected_sha256=sha256_file(tar_sym))
 
     # 4. Size bomb (> max_bytes)
     tar_big = _make_tar(tmp_path / "big.tar.gz", _valid_entries() + [("assets/big.bin", b"A" * 4096, "file")])
     with pytest.raises(ValueError, match="exceeds max uncompressed size"):
-        verify_and_extract_bundle(tar_big, tmp_path / "out4", max_bytes=1024)
+        verify_and_extract_bundle(tar_big, tmp_path / "out4", expected_sha256=sha256_file(tar_big), max_bytes=1024)
 
     # 5. Incompatible api_version
     tar_bad_api = _make_tar(tmp_path / "bad_api.tar.gz", _valid_entries(api_version="v2"))
     with pytest.raises(ValueError, match="Incompatible manifest api_version"):
-        verify_and_extract_bundle(tar_bad_api, tmp_path / "out5")
+        verify_and_extract_bundle(tar_bad_api, tmp_path / "out5", expected_sha256=sha256_file(tar_bad_api))
 
     # 6. Referenced asset missing
     tar_no_asset = _make_tar(tmp_path / "no_asset.tar.gz", _valid_entries(include_asset=False))
     with pytest.raises(ValueError, match="Referenced asset missing"):
-        verify_and_extract_bundle(tar_no_asset, tmp_path / "out6")
+        verify_and_extract_bundle(tar_no_asset, tmp_path / "out6", expected_sha256=sha256_file(tar_no_asset))
 
 
 def test_setup_web_ubuntu_cli_guards_and_dry_run():

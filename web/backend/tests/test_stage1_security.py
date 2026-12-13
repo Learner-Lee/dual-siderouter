@@ -64,6 +64,7 @@ def make_settings(tmp_path: Path, **overrides) -> WebSettings:
         web_allowed_origins=frozenset({parse_origin_strict(VALID_ORIGIN)}),
         web_trusted_proxies=frozenset({"127.0.0.1", "::1"}),
         cluster_lock_path=str(tmp_path / "locks/cluster-op.lock"),
+        cluster_lock_auto_create=True,
         op_state_path=str(tmp_path / "web-state/op_state.json"),
         audit_log_path=str(tmp_path / "audit.jsonl"),
         frontend_dist_dir=str(tmp_path / "dist"),

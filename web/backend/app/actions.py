@@ -1,5 +1,5 @@
-"""Cluster coordinator: background polling, cross-process flock, startup
-reconciliation, maintenance transitions, and symmetric restart guardrails."""
+"""Cluster coordinator: unified lock-first guardrails, real-health maintenance gates,
+strict startup reconciliation, deadline-based restart verification, and MAC cross-check."""
 
 from __future__ import annotations
 
@@ -14,7 +14,14 @@ from fastapi import HTTPException, status
 from .audit import AuditLogger
 from .collectors import MainRouterCollector, OpenWrtCollector, UbuntuCollector
 from .config import WebSettings
-from .lock import ClusterFlock, ClusterLockBusyError, OpStateStore
+from .lock import (
+    BLOCKING_OP_STATUSES,
+    ClusterFlock,
+    ClusterLockBusyError,
+    ClusterLockUnavailableError,
+    OpStateStore,
+)
+from .redact import redact_text
 from .state import ClusterEvaluation, evaluate_cluster_state
 
 
@@ -36,7 +43,7 @@ class ClusterCoordinator:
         self.openwrt = openwrt
         self.main_router = main_router
         self.audit = audit
-        self.flock = ClusterFlock(settings.cluster_lock_path)
+        self.flock = ClusterFlock(settings.cluster_lock_path, auto_create=settings.cluster_lock_auto_create)
         self.op_store = OpStateStore(settings.op_state_path)
 
         self._operations: dict[str, dict[str, Any]] = {}
@@ -47,16 +54,22 @@ class ClusterCoordinator:
         self._last_refresh_mono: float = 0.0
 
     def _stale_windows(self) -> tuple[float, float]:
-        # Freshness thresholds: 3x nominal polling interval
         return (
             max(15.0, self.settings.poll_ubuntu_interval * 3.0),
             max(45.0, self.settings.poll_openwrt_interval * 3.0),
         )
 
+    def _expected_vip_mac(self) -> str | None:
+        if self.ubuntu.snapshot.vip_held is True and self.openwrt.snapshot.vip_held is False:
+            return self.ubuntu.snapshot.mac
+        if self.openwrt.snapshot.vip_held is True and self.ubuntu.snapshot.vip_held is False:
+            return self.openwrt.snapshot.mac
+        return None
+
     def get_active_op(self) -> dict[str, Any] | None:
         if self._active_op_id and self._active_op_id in self._operations:
             op = self._operations[self._active_op_id]
-            if op.get("status") == "running":
+            if op.get("status") in ("running", "in_progress"):
                 return op
         return None
 
@@ -67,51 +80,118 @@ class ClusterCoordinator:
             return self._last_op
         return None
 
+    def _maybe_clear_unverified_states(self) -> None:
+        """Clear reconciled_unknown or recovery_unverified ONLY when a fresh dual-node
+        probe proves the exact target steady state is satisfied."""
+        u = self.ubuntu.snapshot
+        o = self.openwrt.snapshot
+        both_fresh = u.reachable and o.reachable and (u.vip_held is not None) and (o.vip_held is not None)
+        if not both_fresh:
+            return
+
+        # Clear recovery_unverified ONLY when sentinel==False, ubuntu holds VIP, openwrt does not, ubuntu healthy
+        if self._last_op and self._last_op.get("status") == "recovery_unverified":
+            if (u.maintenance_sentinel is False) and (u.vip_held is True) and (o.vip_held is False) and (u.healthy is True):
+                self._last_op["status"] = "completed"
+                self._last_op["detail"] = "Confirmed Ubuntu reclaimed VIP cleanly"
+                self._last_op["updated_at"] = _now_iso()
+                self.op_store.save(self._last_op)
+
+        if self.reconciled_unknown:
+            action = (self._last_op or {}).get("action", "")
+            cleared = False
+            if action == "maintenance_exit":
+                cleared = (
+                    (u.maintenance_sentinel is False)
+                    and (u.vip_held is True)
+                    and (o.vip_held is False)
+                    and (u.healthy is True)
+                )
+            elif action == "maintenance_enter":
+                cleared = (
+                    (u.maintenance_sentinel is True)
+                    and (o.vip_held is True)
+                    and (u.vip_held is False)
+                    and (o.healthy is True)
+                )
+            else:
+                ev = self.evaluate(ignore_reconciled=True)
+                cleared = ev.cluster_state in ("normal", "maintenance_active", "failover")
+            if cleared:
+                self.reconciled_unknown = False
+                if self._last_op and self._last_op.get("status") == "reconciled_unknown":
+                    self._last_op["status"] = "reconciled_ok"
+                    self._last_op["detail"] = "Confirmed clean dual-node state after reconciliation"
+                    self._last_op["updated_at"] = _now_iso()
+                    self.op_store.save(self._last_op)
+
     async def refresh_all(self, *, force: bool = False) -> dict[str, Any]:
         now = time.monotonic()
         if not force and (now - self._last_refresh_mono) < 2.0:
             return self.get_status_payload()
         self._last_refresh_mono = now
-        await asyncio.gather(self.ubuntu.collect(), self.openwrt.collect())
-        await self.main_router.collect()
-        # If previously in reconciled_unknown, clear automatically once fresh dual-node probe is clean
-        if self.reconciled_unknown:
-            ev = self.evaluate()
-            if ev.cluster_state in ("normal", "maintenance_active", "failover"):
-                self.reconciled_unknown = False
-                if self._last_op and self._last_op.get("status") == "reconciled_unknown":
-                    self._last_op["status"] = "reconciled_ok"
-                    self._last_op["updated_at"] = _now_iso()
-                    self.op_store.save(self._last_op)
+        await asyncio.gather(
+            self.ubuntu.collect(force_fresh=True),
+            self.openwrt.collect(force_fresh=True),
+        )
+        await self.main_router.collect(expected_vip_mac=self._expected_vip_mac())
+        self._maybe_clear_unverified_states()
         return self.get_status_payload()
 
     async def reconcile_on_startup(self) -> None:
-        """Inspect persisted op_state.json on startup & probe both nodes freshly."""
+        """Inspect persisted op_state.json on startup & perform fresh dual-node probe."""
         persisted = self.op_store.load()
         if persisted:
             self._last_op = persisted
             if persisted.get("op_id"):
                 self._operations[persisted["op_id"]] = persisted
 
-        await asyncio.gather(self.ubuntu.collect(), self.openwrt.collect())
-        await self.main_router.collect()
+        await asyncio.gather(
+            self.ubuntu.collect(force_fresh=True),
+            self.openwrt.collect(force_fresh=True),
+        )
+        await self.main_router.collect(expected_vip_mac=self._expected_vip_mac())
 
-        if persisted and persisted.get("status") in (
-            "running",
-            "in_progress",
-            "entering_maintenance",
-            "recovering",
-            "reconciled_unknown",
-        ):
-            ev = self.evaluate(ignore_reconciled=True)
-            if ev.cluster_state in ("normal", "maintenance_active", "failover"):
+        if not persisted:
+            return
+
+        st = persisted.get("status", "")
+        if st in BLOCKING_OP_STATUSES:
+            u = self.ubuntu.snapshot
+            o = self.openwrt.snapshot
+            action = persisted.get("action", "")
+            both_fresh = u.reachable and o.reachable and (u.vip_held is not None) and (o.vip_held is not None)
+
+            if st in ("recovery_unverified", "maintenance_unverified"):
+                # Keep explicit unverified status unless exact recovery condition is now met
+                self._maybe_clear_unverified_states()
+                return
+
+            confirmed = False
+            if both_fresh and persisted.get("op_id") != "corrupted":
+                if action == "maintenance_exit":
+                    confirmed = (
+                        (u.maintenance_sentinel is False)
+                        and (u.vip_held is True)
+                        and (o.vip_held is False)
+                        and (u.healthy is True)
+                    )
+                elif action == "maintenance_enter":
+                    confirmed = (
+                        (u.maintenance_sentinel is True)
+                        and (o.vip_held is True)
+                        and (u.vip_held is False)
+                        and (o.healthy is True)
+                    )
+
+            if confirmed:
                 persisted["status"] = "completed"
-                persisted["detail"] = f"Reconciled clean on startup ({ev.cluster_state})"
+                persisted["detail"] = f"Reconciled clean on startup for {action}"
                 persisted["updated_at"] = _now_iso()
                 self.reconciled_unknown = False
             else:
                 persisted["status"] = "reconciled_unknown"
-                persisted["detail"] = f"Interrupted op could not be confirmed clean on startup ({ev.cluster_state})"
+                persisted["detail"] = f"Interrupted op '{action}' unconfirmed on startup; writes blocked"
                 persisted["updated_at"] = _now_iso()
                 self.reconciled_unknown = True
             self.op_store.save(persisted)
@@ -167,7 +247,14 @@ class ClusterCoordinator:
             "main_router": self.main_router.snapshot,
         }
 
-    def _begin_op_or_409(self, action: str, client_ip: str) -> dict[str, Any]:
+    async def _lock_and_preflight(self) -> ClusterEvaluation:
+        """Unified lock-first guardrail for ALL mutating actions:
+        1. Reject if an in-process active op is running (return 409 + op_id).
+        2. Acquire OS cross-process flock FIRST.
+        3. Re-read persistent op_state.json under lock; reject any blocking/corrupt state.
+        4. Trigger a BRAND-NEW force_fresh=True dual-node probe under lock.
+        Caller MUST release self.flock on any subsequent rejection before spawning bg task.
+        """
         active = self.get_active_op()
         if active is not None:
             raise HTTPException(
@@ -178,15 +265,7 @@ class ClusterCoordinator:
                     "op_id": active["op_id"],
                 },
             )
-        if self.reconciled_unknown:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={
-                    "code": "reconciled_unknown",
-                    "message": "Previous operation state is unverified; refresh dual-node status before writing",
-                    "op_id": (self._last_op or {}).get("op_id"),
-                },
-            )
+
         try:
             self.flock.acquire_or_raise()
         except ClusterLockBusyError as exc:
@@ -194,12 +273,57 @@ class ClusterCoordinator:
                 status_code=status.HTTP_409_CONFLICT,
                 detail={"code": "lock_busy", "message": str(exc)},
             ) from exc
+        except ClusterLockUnavailableError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "lock_unavailable", "message": str(exc)},
+            ) from exc
 
+        try:
+            persisted = self.op_store.load()
+            if persisted:
+                self._last_op = persisted
+                pst = persisted.get("status", "")
+                if pst in BLOCKING_OP_STATUSES:
+                    if pst == "reconciled_unknown":
+                        self.reconciled_unknown = True
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": pst,
+                            "message": f"Cluster operation blocked by persisted op_state status={pst!r}",
+                            "op_id": persisted.get("op_id"),
+                        },
+                    )
+            if self.reconciled_unknown:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": "reconciled_unknown",
+                        "message": "Previous operation state is unverified; refresh dual-node status first",
+                        "op_id": (self._last_op or {}).get("op_id"),
+                    },
+                )
+
+            # Brand-new fresh dual-node sample (never reuse stale or in-flight pre-action snapshot!)
+            await asyncio.gather(
+                self.ubuntu.collect(force_fresh=True),
+                self.openwrt.collect(force_fresh=True),
+            )
+            return self.evaluate()
+        except Exception:
+            self.flock.release()
+            raise
+
+    def _create_locked_op(self, action: str, target: str, client_ip: str) -> dict[str, Any]:
         op_id = f"op-{secrets.token_hex(6)}"
         rec: dict[str, Any] = {
+            "source": "web",
             "op_id": op_id,
             "action": action,
-            "status": "running",
+            "target": target,
+            "status": "in_progress",
+            "stage": "started",
             "started_at": _now_iso(),
             "updated_at": _now_iso(),
             "client_ip": client_ip,
@@ -213,7 +337,8 @@ class ClusterCoordinator:
 
     def _finish_op(self, rec: dict[str, Any], final_status: str, detail: str) -> None:
         rec["status"] = final_status
-        rec["detail"] = detail
+        rec["stage"] = final_status
+        rec["detail"] = redact_text(detail, max_chars=512)
         rec["updated_at"] = _now_iso()
         if self._active_op_id == rec["op_id"]:
             self._active_op_id = None
@@ -227,21 +352,38 @@ class ClusterCoordinator:
         task.add_done_callback(self._bg_tasks.discard)
 
     async def start_maintenance_enter(self, client_ip: str) -> dict[str, Any]:
-        # Pre-flight fresh dual-node check BEFORE acquiring lock
-        await asyncio.gather(self.ubuntu.collect(), self.openwrt.collect())
-        ev = self.evaluate()
-        if ev.cluster_state in ("split_brain", "unknown"):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={"code": ev.cluster_state, "message": f"Cannot enter maintenance in state {ev.cluster_state}"},
-            )
-        if not self.openwrt.snapshot.reachable or self.openwrt.snapshot.healthy is not True:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={"code": "backup_unhealthy", "message": "OpenWrt backup must be reachable and healthy before entering maintenance"},
-            )
+        ev = await self._lock_and_preflight()
+        try:
+            u = self.ubuntu.snapshot
+            o = self.openwrt.snapshot
+            if ev.cluster_state in ("split_brain", "unknown", "degraded", "recovery_unverified", "maintenance_unverified"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"code": ev.cluster_state, "message": f"Cannot enter maintenance in state {ev.cluster_state}"},
+                )
+            if u.maintenance_sentinel is True:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"code": "already_in_maintenance", "message": "Maintenance sentinel is already active"},
+                )
+            if not (u.vip_held is True and o.vip_held is False):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"code": "vip_not_on_ubuntu", "message": "Ubuntu must uniquely hold VIP before entering maintenance"},
+                )
+            if not (o.reachable and o.healthy is True and o.services.get("keepalived") == "active"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": "backup_unhealthy",
+                        "message": "OpenWrt backup must be reachable, healthy, and running keepalived before entering maintenance",
+                    },
+                )
+            rec = self._create_locked_op("maintenance_enter", "cluster", client_ip)
+        except Exception:
+            self.flock.release()
+            raise
 
-        rec = self._begin_op_or_409("maintenance_enter", client_ip)
         self.audit.log("maintenance_enter", result="started", client_ip=client_ip, op_id=rec["op_id"])
 
         async def _run() -> None:
@@ -254,7 +396,10 @@ class ClusterCoordinator:
 
                 deadline = time.monotonic() + self.settings.maintenance_enter_timeout
                 while True:
-                    await asyncio.gather(self.ubuntu.collect(), self.openwrt.collect())
+                    await asyncio.gather(
+                        self.ubuntu.collect(force_fresh=True),
+                        self.openwrt.collect(force_fresh=True),
+                    )
                     u_s = self.ubuntu.snapshot
                     o_s = self.openwrt.snapshot
                     if u_s.reachable and o_s.reachable and (o_s.vip_held is True) and (u_s.vip_held is False) and (o_s.healthy is True):
@@ -262,7 +407,6 @@ class ClusterCoordinator:
                         self.audit.log("maintenance_enter", result="completed", client_ip=client_ip, op_id=rec["op_id"])
                         return
                     if time.monotonic() >= deadline:
-                        # Keep sentinel in place, mark maintenance_unverified!
                         self._finish_op(
                             rec,
                             "maintenance_unverified",
@@ -278,14 +422,32 @@ class ClusterCoordinator:
         return rec
 
     async def start_maintenance_exit(self, client_ip: str) -> dict[str, Any]:
-        await asyncio.gather(self.ubuntu.collect(), self.openwrt.collect())
-        ev = self.evaluate()
-        if ev.cluster_state == "split_brain":
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={"code": "split_brain", "message": "Refusing maintenance exit during split-brain"},
-            )
-        rec = self._begin_op_or_409("maintenance_exit", client_ip)
+        ev = await self._lock_and_preflight()
+        try:
+            u = self.ubuntu.snapshot
+            if ev.cluster_state in ("split_brain", "unknown"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"code": ev.cluster_state, "message": f"Refusing maintenance exit in state {ev.cluster_state}"},
+                )
+            if u.maintenance_sentinel is not True:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"code": "not_in_maintenance", "message": "Maintenance sentinel is not active"},
+                )
+            if u.healthy is not True:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": "ubuntu_unhealthy",
+                        "message": "Ubuntu failed real health check; refusing to exit maintenance mode",
+                    },
+                )
+            rec = self._create_locked_op("maintenance_exit", "cluster", client_ip)
+        except Exception:
+            self.flock.release()
+            raise
+
         self.audit.log("maintenance_exit", result="started", client_ip=client_ip, op_id=rec["op_id"])
 
         async def _run() -> None:
@@ -298,7 +460,10 @@ class ClusterCoordinator:
 
                 deadline = time.monotonic() + self.settings.maintenance_exit_timeout
                 while True:
-                    await asyncio.gather(self.ubuntu.collect(), self.openwrt.collect())
+                    await asyncio.gather(
+                        self.ubuntu.collect(force_fresh=True),
+                        self.openwrt.collect(force_fresh=True),
+                    )
                     u_s = self.ubuntu.snapshot
                     o_s = self.openwrt.snapshot
                     if u_s.reachable and o_s.reachable and (u_s.vip_held is True) and (o_s.vip_held is False) and (u_s.healthy is True):
@@ -340,42 +505,49 @@ class ClusterCoordinator:
                 detail=f"Unsupported service {service!r} for node {node!r}",
             )
 
-        await asyncio.gather(self.ubuntu.collect(), self.openwrt.collect())
-        ev = self.evaluate()
-
-        # Hard guardrails NEVER bypassed by force_when_peer_unhealthy!
-        if ev.cluster_state in ("split_brain", "unknown"):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={
-                    "code": ev.cluster_state,
-                    "message": f"Cannot restart service while cluster_state={ev.cluster_state}",
-                },
-            )
-        if self.reconciled_unknown:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={"code": "reconciled_unknown", "message": "Cannot restart while reconciled_unknown"},
-            )
-
-        # Symmetric active-VIP guardrail: applies equally whether ubuntu or openwrt holds VIP
-        target_snap = self.ubuntu.snapshot if node == "ubuntu" else self.openwrt.snapshot
-        peer_snap = self.openwrt.snapshot if node == "ubuntu" else self.ubuntu.snapshot
-        if target_snap.vip_held is True:
-            peer_ok = peer_snap.reachable and (peer_snap.healthy is True)
-            if not peer_ok and not force_when_peer_unhealthy:
+        ev = await self._lock_and_preflight()
+        try:
+            u = self.ubuntu.snapshot
+            o = self.openwrt.snapshot
+            # Hard guardrails NEVER bypassed by force_when_peer_unhealthy!
+            if ev.cluster_state in ("split_brain", "unknown", "recovery_unverified", "maintenance_unverified"):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail={
-                        "code": "peer_unhealthy",
-                        "message": (
-                            f"Node '{node}' currently holds VIP and peer '{peer_snap.node}' is not confirmed healthy. "
-                            "Pass force_when_peer_unhealthy=true to override."
-                        ),
+                        "code": ev.cluster_state,
+                        "message": f"Cannot restart service while cluster_state={ev.cluster_state}",
+                    },
+                )
+            if u.vip_held is False and o.vip_held is False:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": "no_vip_holder",
+                        "message": "Neither node holds VIP (degraded/no_vip_holder); refusing restart",
                     },
                 )
 
-        rec = self._begin_op_or_409(f"restart:{node}:{service}", client_ip)
+            target_snap = u if node == "ubuntu" else o
+            peer_snap = o if node == "ubuntu" else u
+            if target_snap.vip_held is True:
+                peer_ok = peer_snap.reachable and (peer_snap.healthy is True)
+                if not peer_ok and not force_when_peer_unhealthy:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": "peer_unhealthy",
+                            "message": (
+                                f"Node '{node}' currently holds VIP and peer '{peer_snap.node}' is not confirmed healthy. "
+                                "Pass force_when_peer_unhealthy=true to override."
+                            ),
+                        },
+                    )
+
+            rec = self._create_locked_op(f"restart:{node}:{service}", f"{node}:{service}", client_ip)
+        except Exception:
+            self.flock.release()
+            raise
+
         self.audit.log(
             f"restart_{node}_{service}",
             result="started",
@@ -388,19 +560,35 @@ class ClusterCoordinator:
             try:
                 if node == "ubuntu":
                     ok, msg = await self.ubuntu.restart_service(service)
-                    await self.ubuntu.collect()
-                    healthy_after = self.ubuntu.snapshot.healthy is True
+                    deadline = time.monotonic() + self.settings.restart_health_timeout_ubuntu
+                    collector = self.ubuntu
                 else:
                     ok, msg = await self.openwrt.restart_service(service)
-                    await self.openwrt.collect()
-                    healthy_after = self.openwrt.snapshot.healthy is True
+                    deadline = time.monotonic() + self.settings.restart_health_timeout_openwrt
+                    collector = self.openwrt
 
-                if ok and healthy_after:
+                if not ok:
+                    self._finish_op(rec, "failed", f"Restart {node}/{service} command failed: {msg}")
+                    self.audit.log(f"restart_{node}_{service}", result="failed", client_ip=client_ip, op_id=rec["op_id"], detail=msg)
+                    return
+
+                # Post-restart real deadline polling with force_fresh=True
+                healthy_after = False
+                while True:
+                    snap = await collector.collect(force_fresh=True)
+                    if snap.reachable and snap.healthy is True:
+                        healthy_after = True
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+                    await asyncio.sleep(min(1.0, self.settings.transition_fast_poll_interval))
+
+                if healthy_after:
                     self._finish_op(rec, "completed", f"Restarted {node}/{service} and health verified")
                     self.audit.log(f"restart_{node}_{service}", result="completed", client_ip=client_ip, op_id=rec["op_id"])
                 else:
-                    self._finish_op(rec, "failed", f"Restart {node}/{service} ok={ok} healthy_after={healthy_after}: {msg}")
-                    self.audit.log(f"restart_{node}_{service}", result="failed", client_ip=client_ip, op_id=rec["op_id"], detail=msg)
+                    self._finish_op(rec, "failed", f"Restart {node}/{service} completed but health did not pass within deadline")
+                    self.audit.log(f"restart_{node}_{service}", result="failed", client_ip=client_ip, op_id=rec["op_id"], detail="post-restart health timeout")
             except Exception as exc:
                 self._finish_op(rec, "failed", f"unexpected error: {exc}")
 

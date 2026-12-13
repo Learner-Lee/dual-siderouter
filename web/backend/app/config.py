@@ -146,13 +146,14 @@ class WebSettings:
     # Host paths
     helper_path: str = "/usr/local/bin/dsr-web-helper"
     use_sudo_for_helper: bool = True
-    maintenance_sentinel_path: str = "/var/lib/dual-siderouter/maintenance"
+    maintenance_sentinel_path: str = "/var/lib/dual-siderouter/sentinel/maintenance"
     cluster_lock_path: str = "/var/lib/dual-siderouter/locks/cluster-op.lock"
+    cluster_lock_auto_create: bool = False
     op_state_path: str = "/var/lib/dual-siderouter/web-state/op_state.json"
     audit_log_path: str = "/var/log/dual-siderouter-web/audit.jsonl"
     frontend_dist_dir: str = "/opt/dual-siderouter-web/current"
 
-    # Polling intervals (seconds)
+    # Polling intervals & operation deadlines (seconds)
     poll_ubuntu_interval: float = 5.0
     poll_openwrt_interval: float = 15.0
     poll_merlin_interval: float = 30.0
@@ -160,6 +161,8 @@ class WebSettings:
     transition_fast_poll_interval: float = 2.0
     maintenance_enter_timeout: float = 15.0
     maintenance_exit_timeout: float = 60.0
+    restart_health_timeout_ubuntu: float = 15.0
+    restart_health_timeout_openwrt: float = 25.0
 
     # Session & rate limit
     session_abs_ttl_seconds: int = 12 * 3600
@@ -233,10 +236,13 @@ class WebSettings:
             helper_path=get("DSR_WEB_HELPER_PATH", "/usr/local/bin/dsr-web-helper")
             or "/usr/local/bin/dsr-web-helper",
             use_sudo_for_helper=_parse_bool(get("DSR_WEB_USE_SUDO"), True),
-            maintenance_sentinel_path=get("MAINTENANCE_SENTINEL_PATH", "/var/lib/dual-siderouter/maintenance")
-            or "/var/lib/dual-siderouter/maintenance",
+            maintenance_sentinel_path=get(
+                "MAINTENANCE_SENTINEL_PATH", "/var/lib/dual-siderouter/sentinel/maintenance"
+            )
+            or "/var/lib/dual-siderouter/sentinel/maintenance",
             cluster_lock_path=get("CLUSTER_LOCK_PATH", "/var/lib/dual-siderouter/locks/cluster-op.lock")
             or "/var/lib/dual-siderouter/locks/cluster-op.lock",
+            cluster_lock_auto_create=_parse_bool(get("CLUSTER_LOCK_AUTO_CREATE"), False),
             op_state_path=get("OP_STATE_PATH", "/var/lib/dual-siderouter/web-state/op_state.json")
             or "/var/lib/dual-siderouter/web-state/op_state.json",
             audit_log_path=get("AUDIT_LOG_PATH", "/var/log/dual-siderouter-web/audit.jsonl")

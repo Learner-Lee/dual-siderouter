@@ -12,9 +12,19 @@ VIP="{{VIP}}"
 
 case "${SSH_ORIGINAL_COMMAND:-}" in
   status)
-    VIP_HELD=0
-    if ip -4 addr show dev "$BACKUP_IFACE" 2>/dev/null | grep -Fq "inet ${VIP}/"; then
-      VIP_HELD=1
+    VIP_JSON="null"
+    VIP_ERR="true"
+    if IP_OUT="$(ip -4 addr show dev "$BACKUP_IFACE" 2>/dev/null)"; then
+      VIP_ERR="false"
+      if printf '%s\n' "$IP_OUT" | grep -Fq "inet ${VIP}/"; then
+        VIP_JSON="true"
+      else
+        VIP_JSON="false"
+      fi
+    fi
+    MAC_VAL=""
+    if [ -r "/sys/class/net/${BACKUP_IFACE}/address" ]; then
+      MAC_VAL="$(tr -d '\r\n' < "/sys/class/net/${BACKUP_IFACE}/address" 2>/dev/null || true)"
     fi
     HEALTHY=0
     if /usr/local/bin/chk_side_router.sh >/dev/null 2>&1; then
@@ -26,9 +36,11 @@ case "${SSH_ORIGINAL_COMMAND:-}" in
     pidof clash_meta >/dev/null 2>&1 && OC_UP=1
     MOS_UP=0
     pidof mosdns >/dev/null 2>&1 && MOS_UP=1
-    printf '{"node":"openwrt","vip_held":%s,"healthy":%s,"services":{"keepalived":"%s","openclash":"%s","mosdns":"%s"} }\n' \
-      "$([ "$VIP_HELD" -eq 1 ] && echo true || echo false)" \
+    printf '{"node":"openwrt","vip_held":%s,"vip_query_err":%s,"healthy":%s,"mac":"%s","services":{"keepalived":"%s","openclash":"%s","mosdns":"%s"} }\n' \
+      "$VIP_JSON" \
+      "$VIP_ERR" \
       "$([ "$HEALTHY" -eq 1 ] && echo true || echo false)" \
+      "$MAC_VAL" \
       "$([ "$KA_UP" -eq 1 ] && echo active || echo inactive)" \
       "$([ "$OC_UP" -eq 1 ] && echo active || echo inactive)" \
       "$([ "$MOS_UP" -eq 1 ] && echo active || echo inactive)"

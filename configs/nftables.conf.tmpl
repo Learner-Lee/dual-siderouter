@@ -187,7 +187,8 @@ table ip mihomo {
     chain forward {
         type filter hook forward priority mangle; policy accept;
 
-        # Clamp TCP MSS to path MTU (prevents PPPoE 1492 PMTU blackholes on single-arm forwarding)
-        tcp flags syn tcp option maxseg size set rt mtu
+        # Clamp TCP MSS on single-arm forwarded LAN flows only (direct-forwarded traffic;
+        # Mihomo REDIRECT/OUTPUT sockets terminate locally and rely on tcp_mtu_probing / PPPoE dialer clamping)
+        iifname "{{MASTER_IFACE}}" oifname "{{MASTER_IFACE}}" tcp flags syn tcp option maxseg size set rt mtu
     }
 }

@@ -6,9 +6,11 @@
 # Security guarantees:
 # - Strictly enforces `[ "$#" -eq 1 ]` and fixed `case "$1"` subcommands ONLY.
 # - Resets PATH and IFS; never accepts free-form arguments, paths, or service names.
-# - Reads Mihomo secret ONLY inside this root helper and outputs redacted JSON summary
-#   so `dsr-web` NEVER sees the Mihomo API secret.
-# - Logs every mutating action to syslog/journald via `logger -t dsr-web-helper`.
+# - Reads Mihomo secret ONLY inside this root helper and outputs redacted JSON summary.
+# - Checks `ip -4 addr show dev "$MASTER_IFACE"` FIRST: if rc!=0 emits vip_held=null
+#   & vip_query_err=true (NEVER false!).
+# - `maintenance-exit` enforces `/usr/local/bin/chk_side_router.sh` BEFORE removing
+#   sentinel so direct helper calls also verify real health!
 # ==============================================================================
 set -euo pipefail
 
@@ -23,7 +25,9 @@ fi
 CMD="$1"
 MASTER_IFACE="{{MASTER_IFACE}}"
 VIP="{{VIP}}"
-SENTINEL="/var/lib/dual-siderouter/maintenance"
+SENTINEL_DIR="/var/lib/dual-siderouter/sentinel"
+SENTINEL="${SENTINEL_DIR}/maintenance"
+LEGACY_SENTINEL="/var/lib/dual-siderouter/maintenance"
 
 audit_log() {
   if command -v logger >/dev/null 2>&1; then
@@ -33,11 +37,11 @@ audit_log() {
 
 case "$CMD" in
   status-local)
-    python3 - "$MASTER_IFACE" "$VIP" "$SENTINEL" <<'PYSTATUS'
+    python3 - "$MASTER_IFACE" "$VIP" "$SENTINEL" "$LEGACY_SENTINEL" <<'PYSTATUS'
 import json, os, subprocess, sys, urllib.request
 from datetime import datetime, timezone
 
-iface, vip, sentinel = sys.argv[1], sys.argv[2], sys.argv[3]
+iface, vip, sentinel, legacy_sentinel = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
 def run(cmd):
     try:
@@ -47,7 +51,19 @@ def run(cmd):
         return 1, ""
 
 rc, ip_out = run(["ip", "-4", "addr", "show", "dev", iface])
-vip_held = (rc == 0) and (f"inet {vip}/" in ip_out)
+if rc != 0:
+    vip_held = None
+    vip_query_err = True
+else:
+    vip_held = f"inet {vip}/" in ip_out
+    vip_query_err = False
+
+mac = None
+try:
+    with open(f"/sys/class/net/{iface}/address", "r", encoding="utf-8") as f:
+        mac = f.read().strip() or None
+except Exception:
+    mac = None
 
 services = {}
 for svc in ("mihomo", "mosdns", "keepalived", "mihomo-nftables", "mihomo-tproxy-route"):
@@ -57,7 +73,6 @@ for svc in ("mihomo", "mosdns", "keepalived", "mihomo-nftables", "mihomo-tproxy-
 chk_rc, _ = run(["/usr/local/bin/chk_side_router.sh"])
 healthy = (chk_rc == 0)
 
-# Query local Mihomo API with root-only secret; emit ONLY redacted proxy summary
 mihomo_summary = None
 try:
     import yaml
@@ -96,8 +111,10 @@ except Exception:
 print(json.dumps({
     "node": "ubuntu",
     "vip_held": vip_held,
+    "vip_query_err": vip_query_err,
     "healthy": healthy,
-    "maintenance_sentinel": os.path.isfile(sentinel),
+    "maintenance_sentinel": os.path.isfile(sentinel) or os.path.isfile(legacy_sentinel),
+    "mac": mac,
     "services": services,
     "mihomo": mihomo_summary,
     "conntrack": conntrack,
@@ -147,16 +164,21 @@ PYSTATUS
 
   maintenance-enter)
     audit_log "action=maintenance-enter"
-    install -d -o root -g root -m 0755 /var/lib/dual-siderouter
-    tmp_s="/var/lib/dual-siderouter/.maintenance.tmp.$$"
+    install -d -o root -g root -m 0755 "$SENTINEL_DIR"
+    tmp_s="${SENTINEL_DIR}/.maintenance.tmp.$$"
     printf 'entered_at=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$tmp_s"
     chmod 0644 "$tmp_s"
     mv "$tmp_s" "$SENTINEL"
     ;;
 
   maintenance-exit)
+    if ! /usr/local/bin/chk_side_router.sh >/dev/null 2>&1; then
+      audit_log "action=maintenance-exit result=rejected_unhealthy"
+      echo "ERROR: refusing maintenance-exit because chk_side_router.sh failed" >&2
+      exit 1
+    fi
     audit_log "action=maintenance-exit"
-    rm -f "$SENTINEL"
+    rm -f "$SENTINEL" "$LEGACY_SENTINEL"
     ;;
 
   *)

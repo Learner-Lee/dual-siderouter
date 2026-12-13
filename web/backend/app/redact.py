@@ -1,4 +1,4 @@
-"""Log sanitization, control-character stripping, secret redaction, and size capping."""
+"""Log & error sanitization: control-char stripping, secret/JSON/URI redaction, size cap."""
 
 from __future__ import annotations
 
@@ -7,22 +7,32 @@ import re
 MAX_LOG_LINES = 200
 MAX_LOG_BYTES = 64 * 1024
 
-# ANSI CSI/OSC escape sequences
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
-# Control chars except \n (0x0a) and \t (0x09)
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
+_SENSITIVE_KEYS = (
+    r"(?:secret|password|passwd|api[_-]?key|access[_-]?token|token|"
+    r"public[_-]?key|private[_-]?key|short[_-]?id|uuid|auth[_-]?pass)"
+)
+
 _REDACT_PATTERNS = [
+    # Proxy / URL credentials: scheme://user:pass@host
+    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@"), r"\1[REDACTED]:[REDACTED]@"),
     # Authorization: Bearer <token>
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+"), r"\1[REDACTED]"),
-    # YAML/JSON/KV secrets: secret, password, passwd, token, public-key, private-key, short-id, uuid, auth_pass
+    # JSON / quoted KV (handles spaces inside quoted secret values!)
     (
-        re.compile(
-            r"(?i)(\b(?:secret|password|passwd|api[_-]?key|access[_-]?token|token|"
-            r"public[_-]?key|private[_-]?key|short[_-]?id|uuid|auth[_-]?pass)\b"
-            r"\s*[:=]\s*['\"]?)([^\s'\",;}{]+)(['\"]?)"
-        ),
+        re.compile(rf'(?i)(["\']?{_SENSITIVE_KEYS}["\']?\s*[:=]\s*")([^"\r\n]*)(")'),
         r"\1[REDACTED]\3",
+    ),
+    (
+        re.compile(rf"(?i)(['\"]?{_SENSITIVE_KEYS}['\"]?\s*[:=]\s*')([^'\r\n]*)(')"),
+        r"\1[REDACTED]\3",
+    ),
+    # Unquoted KV secrets
+    (
+        re.compile(rf"(?i)(\b{_SENSITIVE_KEYS}\b\s*[:=]\s*)([^\s'\",;}}{{]+)"),
+        r"\1[REDACTED]",
     ),
     # URL query parameters like ?token=xxx&key=yyy&secret=zzz
     (
@@ -46,6 +56,17 @@ def sanitize_line(line: str) -> str:
     return cleaned
 
 
+def redact_text(text: str, *, max_chars: int = 2048) -> str:
+    """Redact arbitrary single/multi-line stderr or operation detail text."""
+    if not text:
+        return ""
+    lines = [sanitize_line(ln) for ln in text.splitlines()]
+    joined = "\n".join(lines)
+    if len(joined) > max_chars:
+        return joined[: max_chars - 14] + "...[TRUNCATED]"
+    return joined
+
+
 def sanitize_logs(raw_text: str, max_lines: int = 50) -> list[str]:
     """Return sanitized plain-text log lines capped at min(max_lines, 200) and 64KB."""
     cap_lines = max(1, min(int(max_lines), MAX_LOG_LINES))
@@ -59,7 +80,9 @@ def sanitize_logs(raw_text: str, max_lines: int = 50) -> list[str]:
         if total_bytes + encoded_len > MAX_LOG_BYTES:
             remaining = MAX_LOG_BYTES - total_bytes
             if remaining > 16:
-                out.append(safe.encode("utf-8")[: remaining - 16].decode("utf-8", errors="ignore") + "...[TRUNCATED]")
+                out.append(
+                    safe.encode("utf-8")[: remaining - 16].decode("utf-8", errors="ignore") + "...[TRUNCATED]"
+                )
             break
         out.append(safe)
         total_bytes += encoded_len

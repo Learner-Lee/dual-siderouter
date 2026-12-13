@@ -1,4 +1,4 @@
-"""Structured JSONL audit logger for dual-siderouter/web."""
+"""Structured JSONL audit logger with tail-only bounded reader and redaction."""
 
 from __future__ import annotations
 
@@ -8,7 +8,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .redact import sanitize_line
+from .redact import redact_text
+
+MAX_TAIL_READ_BYTES = 64 * 1024
 
 
 class AuditLogger:
@@ -34,9 +36,12 @@ class AuditLogger:
         if op_id:
             entry["op_id"] = op_id
         if detail:
-            entry["detail"] = sanitize_line(detail)
+            entry["detail"] = redact_text(detail, max_chars=512)
         if extra:
-            entry["extra"] = extra
+            safe_extra = {}
+            for k, v in extra.items():
+                safe_extra[k] = redact_text(v, max_chars=256) if isinstance(v, str) else v
+            entry["extra"] = safe_extra
 
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -47,17 +52,25 @@ class AuditLogger:
             finally:
                 os.close(fd)
         except OSError:
-            # Never crash control plane if audit log path is temporarily unwritable
             pass
         return entry
 
     def recent(self, limit: int = 30) -> list[dict[str, Any]]:
+        """Read only the last MAX_TAIL_READ_BYTES of audit.jsonl (O(1) memory)."""
         if not self.path.is_file():
             return []
         try:
-            lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
+            with self.path.open("rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                start = max(0, size - MAX_TAIL_READ_BYTES)
+                f.seek(start)
+                chunk = f.read().decode("utf-8", errors="replace")
         except OSError:
             return []
+        lines = chunk.splitlines()
+        if start > 0 and lines:
+            lines = lines[1:]  # drop partial first line
         items: list[dict[str, Any]] = []
         for raw in lines[-max(1, min(limit, 200)) :]:
             try:

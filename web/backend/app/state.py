@@ -1,4 +1,4 @@
-"""Deterministic 7+1 cluster & maintenance state machine."""
+"""Deterministic 7+1 cluster & maintenance state machine with strict write guards."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def evaluate_cluster_state(
 ) -> ClusterEvaluation:
     """Compute canonical cluster state from 4 independent dimensions:
     1. maintenance_sentinel (on ubuntu)
-    2. live VIP ownership on both nodes
+    2. live VIP ownership on both nodes (strict True/False; None => vip_unknown!)
     3. true health on both nodes
     4. active / last operation state
     """
@@ -37,8 +37,7 @@ def evaluate_cluster_state(
     o_healthy = openwrt.get("healthy")
     sentinel = bool(ubuntu.get("maintenance_sentinel"))
 
-    # VIP holder summary
-    if u_ok and o_ok:
+    if u_ok and o_ok and u_vip is not None and o_vip is not None:
         if u_vip is True and o_vip is True:
             vip_holder: str | None = "both"
         elif u_vip is True:
@@ -54,7 +53,7 @@ def evaluate_cluster_state(
     else:
         vip_holder = None
 
-    # 1. Split-brain always takes highest priority (blocks writes)
+    # 1. Split-brain always takes highest priority (blocks all writes)
     if u_ok and o_ok and u_vip is True and o_vip is True:
         return ClusterEvaluation(
             cluster_state="split_brain",
@@ -64,8 +63,8 @@ def evaluate_cluster_state(
             write_blocked_reason="split_brain",
         )
 
-    # 2. Active transition ops (entering_maintenance / recovering)
-    if active_op and active_op.get("status") == "running":
+    # 2. Active transition ops
+    if active_op and active_op.get("status") in ("running", "in_progress"):
         act = active_op.get("action")
         if act == "maintenance_enter":
             return ClusterEvaluation(
@@ -84,30 +83,31 @@ def evaluate_cluster_state(
                 write_blocked_reason="operation_in_progress",
             )
 
-    # 3. Missing/stale node data -> unknown (never claim safe_to_maintain_ubuntu from single node!)
+    # 3. Any unreachable/stale node OR vip_held is None (IP query failed) -> unknown / unverified!
     if not u_ok or not o_ok or u_vip is None or o_vip is None:
-        # If sentinel is active and openwrt is unreachable, surface maintenance_unverified
+        reason = "reconciled_unknown" if reconciled_unknown else (
+            "vip_unknown" if (u_ok and o_ok and (u_vip is None or o_vip is None)) else "node_unreachable_or_stale"
+        )
         if sentinel and u_ok and not o_ok:
             return ClusterEvaluation(
                 cluster_state="maintenance_unverified",
                 vip_holder=vip_holder,
                 maintenance_intent=True,
                 safe_to_maintain_ubuntu=False,
-                write_blocked_reason="reconciled_unknown" if reconciled_unknown else "peer_unreachable",
+                write_blocked_reason="reconciled_unknown" if reconciled_unknown else "maintenance_unverified",
             )
         return ClusterEvaluation(
             cluster_state="unknown",
             vip_holder=vip_holder,
             maintenance_intent=sentinel,
             safe_to_maintain_ubuntu=False,
-            write_blocked_reason="reconciled_unknown" if reconciled_unknown else "node_unreachable_or_stale",
+            write_blocked_reason=reason,
         )
 
-    # Both nodes are reachable & fresh from here on.
     write_guard = "reconciled_unknown" if reconciled_unknown else None
     last_status = (last_op or {}).get("status")
 
-    # 4. No VIP holder at all -> degraded
+    # 4. Neither node holds VIP -> degraded (no_vip_holder blocks writes!)
     if u_vip is False and o_vip is False:
         return ClusterEvaluation(
             cluster_state="degraded",
@@ -120,7 +120,7 @@ def evaluate_cluster_state(
     # 5. Maintenance sentinel IS present
     if sentinel:
         if o_vip is True and u_vip is False:
-            if o_healthy is True:
+            if o_healthy is True and last_status != "maintenance_unverified":
                 return ClusterEvaluation(
                     cluster_state="maintenance_active",
                     vip_holder="openwrt",
@@ -133,23 +133,22 @@ def evaluate_cluster_state(
                 vip_holder="openwrt",
                 maintenance_intent=True,
                 safe_to_maintain_ubuntu=False,
-                write_blocked_reason=write_guard,
+                write_blocked_reason=write_guard or "maintenance_unverified",
             )
-        # Sentinel present, but Ubuntu still/again holds VIP:
         if last_status == "maintenance_unverified":
             return ClusterEvaluation(
                 cluster_state="maintenance_unverified",
                 vip_holder="ubuntu",
                 maintenance_intent=True,
                 safe_to_maintain_ubuntu=False,
-                write_blocked_reason=write_guard,
+                write_blocked_reason=write_guard or "maintenance_unverified",
             )
         return ClusterEvaluation(
             cluster_state="maintenance_emergency_takeover",
             vip_holder="ubuntu",
             maintenance_intent=True,
             safe_to_maintain_ubuntu=False,
-            write_blocked_reason=write_guard,
+            write_blocked_reason=write_guard or "maintenance_emergency_takeover",
         )
 
     # 6. Maintenance sentinel is ABSENT
@@ -167,7 +166,7 @@ def evaluate_cluster_state(
             vip_holder="ubuntu",
             maintenance_intent=False,
             safe_to_maintain_ubuntu=False,
-            write_blocked_reason=write_guard,
+            write_blocked_reason=write_guard or "ubuntu_unhealthy",
         )
 
     # Sentinel absent & OpenWrt uniquely holds VIP:
@@ -177,7 +176,7 @@ def evaluate_cluster_state(
             vip_holder="openwrt",
             maintenance_intent=False,
             safe_to_maintain_ubuntu=False,
-            write_blocked_reason=write_guard,
+            write_blocked_reason=write_guard or "recovery_unverified",
         )
     if o_healthy is True:
         return ClusterEvaluation(
@@ -192,5 +191,5 @@ def evaluate_cluster_state(
         vip_holder="openwrt",
         maintenance_intent=False,
         safe_to_maintain_ubuntu=False,
-        write_blocked_reason=write_guard,
+        write_blocked_reason=write_guard or "openwrt_unhealthy",
     )

@@ -114,7 +114,9 @@ class SessionStore:
 
 
 class LoginRateLimiter:
-    """Per-IP failure limiter (5/60s) + global fallback limiter (20/60s)."""
+    """Per-IP failure limiter (5/60s) + global fallback limiter (20/60s) with
+    in-flight slot reservation so concurrent bursts behind the scrypt semaphore
+    cannot bypass rate limits."""
 
     def __init__(
         self,
@@ -130,21 +132,52 @@ class LoginRateLimiter:
         self._clock = clock
         self._by_ip: dict[str, deque[float]] = {}
         self._global: deque[float] = deque()
+        self._inflight_by_ip: dict[str, int] = {}
+        self._inflight_global: int = 0
 
     def _prune_deque(self, dq: deque[float], now: float) -> None:
         cutoff = now - self.window
         while dq and dq[0] <= cutoff:
             dq.popleft()
 
+    def try_reserve(self, client_ip: str) -> tuple[bool, str]:
+        """Synchronously check + reserve an in-flight quota slot BEFORE awaiting scrypt."""
+        now = self._clock()
+        self._prune_deque(self._global, now)
+        if (len(self._global) + self._inflight_global) >= self.global_limit:
+            return False, "global_rate_limit"
+        dq = self._by_ip.get(client_ip)
+        ip_fails = 0
+        if dq is not None:
+            self._prune_deque(dq, now)
+            ip_fails = len(dq)
+        if (ip_fails + self._inflight_by_ip.get(client_ip, 0)) >= self.ip_limit:
+            return False, "ip_rate_limit"
+        self._inflight_global += 1
+        self._inflight_by_ip[client_ip] = self._inflight_by_ip.get(client_ip, 0) + 1
+        return True, ""
+
+    def release_reservation(self, client_ip: str, *, failed: bool) -> None:
+        self._inflight_global = max(0, self._inflight_global - 1)
+        cur = self._inflight_by_ip.get(client_ip, 0)
+        if cur <= 1:
+            self._inflight_by_ip.pop(client_ip, None)
+        else:
+            self._inflight_by_ip[client_ip] = cur - 1
+        if failed:
+            self.record_failure(client_ip)
+        else:
+            self.reset_ip(client_ip)
+
     def check_allowed(self, client_ip: str) -> tuple[bool, str]:
         now = self._clock()
         self._prune_deque(self._global, now)
-        if len(self._global) >= self.global_limit:
+        if (len(self._global) + self._inflight_global) >= self.global_limit:
             return False, "global_rate_limit"
         dq = self._by_ip.get(client_ip)
         if dq is not None:
             self._prune_deque(dq, now)
-            if len(dq) >= self.ip_limit:
+            if (len(dq) + self._inflight_by_ip.get(client_ip, 0)) >= self.ip_limit:
                 return False, "ip_rate_limit"
         return True, ""
 

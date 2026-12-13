@@ -79,11 +79,15 @@ LOCAL_LOCKDIR="/tmp/sync-mihomo-config.lock"
 LOCK_ACQUIRED=0
 REMOTE_LOCK_PID=""
 REMOTE_LOCK_IN_FD=""
+REMOTE_LOCK_OUT_FD=""
 TMP_DIR="$(mktemp -d)"
 
 cleanup_local() {
   if [ -n "$REMOTE_LOCK_IN_FD" ]; then
     eval "exec ${REMOTE_LOCK_IN_FD}>&-" 2>/dev/null || true
+  fi
+  if [ -n "$REMOTE_LOCK_OUT_FD" ]; then
+    eval "exec ${REMOTE_LOCK_OUT_FD}<&-" 2>/dev/null || true
   fi
   if [ -n "$REMOTE_LOCK_PID" ]; then
     kill "$REMOTE_LOCK_PID" 2>/dev/null || true
@@ -129,7 +133,8 @@ fi
 
 RELEASE_ID="$(date +%Y%m%d-%H%M%S)-$$"
 CLUSTER_LOCK_FILE="/var/lib/dual-siderouter/locks/cluster-op.lock"
-MAINTENANCE_SENTINEL="/var/lib/dual-siderouter/maintenance"
+MAINTENANCE_SENTINEL="/var/lib/dual-siderouter/sentinel/maintenance"
+LEGACY_SENTINEL="/var/lib/dual-siderouter/maintenance"
 WEB_OP_STATE_FILE="/var/lib/dual-siderouter/web-state/op_state.json"
 
 acquire_remote_cluster_lock() {
@@ -138,28 +143,41 @@ acquire_remote_cluster_lock() {
   mkfifo "$fifo_in" "$fifo_out"
 
   local remote_cmd
-  remote_cmd="LOCK_FILE='${CLUSTER_LOCK_FILE}'; SENTINEL='${MAINTENANCE_SENTINEL}'; OP_STATE='${WEB_OP_STATE_FILE}'; "
-  remote_cmd+='mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || true; [ -e "$LOCK_FILE" ] || : > "$LOCK_FILE"; '
+  remote_cmd="LOCK_FILE='${CLUSTER_LOCK_FILE}'; SENTINEL='${MAINTENANCE_SENTINEL}'; LEGACY_SENTINEL='${LEGACY_SENTINEL}'; OP_STATE='${WEB_OP_STATE_FILE}'; REL='${RELEASE_ID}'; "
+  remote_cmd+='mkdir -p "$(dirname "$LOCK_FILE")" "$(dirname "$OP_STATE")" 2>/dev/null || true; [ -e "$LOCK_FILE" ] || : > "$LOCK_FILE"; '
   remote_cmd+='exec 9>>"$LOCK_FILE"; '
   remote_cmd+='if ! flock -x -n 9; then echo LOCK_BUSY; exit 10; fi; '
-  remote_cmd+='if [ -f "$SENTINEL" ]; then echo MAINTENANCE_ACTIVE; exit 11; fi; '
-  remote_cmd+='if [ -f "$OP_STATE" ] && command -v python3 >/dev/null 2>&1; then '
-  remote_cmd+='ST_RES="$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); s=str(d.get(\"status\",\"\")); print(\"BLOCKED:\"+s if s in (\"running\",\"in_progress\",\"reconciled_unknown\",\"entering_maintenance\",\"recovering\") else \"OK\")" "$OP_STATE" 2>/dev/null || echo UNREADABLE)"; '
+  remote_cmd+='if [ -f "$SENTINEL" ] || [ -f "$LEGACY_SENTINEL" ]; then echo MAINTENANCE_ACTIVE; exit 11; fi; '
+  remote_cmd+='if ! command -v python3 >/dev/null 2>&1; then echo WEB_OP_BLOCKED:NO_PYTHON3; exit 12; fi; '
+  remote_cmd+='if [ -f "$OP_STATE" ]; then '
+  remote_cmd+='ST_RES="$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); s=str(d.get(\"status\",\"\")); print(\"BLOCKED:\"+s if s in (\"running\",\"in_progress\",\"reconciled_unknown\",\"recovery_unverified\",\"maintenance_unverified\",\"uncertain\",\"entering_maintenance\",\"recovering\") else \"OK\")" "$OP_STATE" 2>/dev/null || echo CORRUPT)"; '
   remote_cmd+='if [ "$ST_RES" != "OK" ]; then echo "WEB_OP_BLOCKED:${ST_RES}"; exit 12; fi; fi; '
-  remote_cmd+='echo LOCK_ACQUIRED; IFS= read -r _unused || true; exit 0'
+  remote_cmd+='write_state() { python3 -c "import json,os,sys,datetime; p=sys.argv[1]; st=sys.argv[2]; stage=sys.argv[3]; rel=sys.argv[4]; d={\"source\":\"cli\",\"op_id\":\"cli-\"+rel,\"action\":\"cli_sync\",\"target\":\"cluster\",\"status\":st,\"stage\":stage,\"release_id\":rel,\"updated_at\":datetime.datetime.now(datetime.timezone.utc).isoformat()}; t=p+\".tmp\"; open(t,\"w\").write(json.dumps(d)); os.replace(t,p)" "$OP_STATE" "$1" "$2" "$REL"; }; '
+  remote_cmd+='write_state "in_progress" "locked"; '
+  remote_cmd+='echo LOCK_ACQUIRED; '
+  remote_cmd+='FINAL_DONE=0; '
+  remote_cmd+='while IFS= read -r cmd; do '
+  remote_cmd+='  case "$cmd" in '
+  remote_cmd+='    PING) echo PONG ;; '
+  remote_cmd+='    STAGE:*) write_state "in_progress" "${cmd#STAGE:}"; echo STAGE_OK ;; '
+  remote_cmd+='    DONE) write_state "completed" "done"; FINAL_DONE=1; echo DONE_OK; break ;; '
+  remote_cmd+='    ABORT:*) write_state "uncertain" "${cmd#ABORT:}"; FINAL_DONE=1; echo ABORT_OK; break ;; '
+  remote_cmd+='  esac; '
+  remote_cmd+='done; '
+  remote_cmd+='if [ "$FINAL_DONE" -eq 0 ]; then write_state "uncertain" "lock_channel_closed"; fi; exit 0'
 
   # Background keepalive SSH process holding exclusive flock on Ubuntu host
   ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
     "$MASTER_SSH" "$remote_cmd" < "$fifo_in" > "$fifo_out" 2>&1 &
   REMOTE_LOCK_PID=$!
 
-  # Open write-end of fifo_in so remote `read` blocks until cleanup_local closes it
   exec 8>"$fifo_in"
   REMOTE_LOCK_IN_FD=8
+  exec 7<"$fifo_out"
+  REMOTE_LOCK_OUT_FD=7
 
-  # Bounded wait for explicit LOCK_ACQUIRED confirmation (never assume spawn == locked!)
   local line=""
-  if ! IFS= read -r -t 20 line < "$fifo_out"; then
+  if ! IFS= read -r -t 20 line <&7; then
     echo "ERROR: timed out waiting for remote cluster lock confirmation on ${MASTER_SSH}; aborting!" >&2
     return 1
   fi
@@ -178,7 +196,7 @@ acquire_remote_cluster_lock() {
       return 1
       ;;
     WEB_OP_BLOCKED:*)
-      echo "ERROR: Web operation state blocks sync (${line}); reconcile/complete Web op first!" >&2
+      echo "ERROR: Web/cluster op_state blocks sync (${line}); reconcile/complete pending op first!" >&2
       return 1
       ;;
     *)
@@ -191,10 +209,31 @@ acquire_remote_cluster_lock() {
 verify_remote_lock_alive() {
   local phase="$1"
   if [ -z "$REMOTE_LOCK_PID" ] || ! kill -0 "$REMOTE_LOCK_PID" 2>/dev/null; then
-    echo "ERROR: STATE_UNCERTAIN — remote cluster lock channel died before ${phase}; stopping subsequent deploys!" >&2
+    echo "ERROR: STATE_UNCERTAIN — remote cluster lock process died before ${phase}; stopping subsequent deploys!" >&2
+    return 1
+  fi
+  if ! printf 'PING\n' >&8 2>/dev/null; then
+    echo "ERROR: STATE_UNCERTAIN — failed writing PING to remote lock channel before ${phase}; stopping subsequent deploys!" >&2
+    return 1
+  fi
+  local pong=""
+  if ! IFS= read -r -t 10 pong <&7; then
+    echo "ERROR: STATE_UNCERTAIN — remote lock channel PING timed out before ${phase}; stopping subsequent deploys!" >&2
+    return 1
+  fi
+  pong="$(printf '%s' "$pong" | tr -d '\r\n')"
+  if [ "$pong" != "PONG" ]; then
+    echo "ERROR: STATE_UNCERTAIN — remote lock channel returned '${pong}' instead of PONG before ${phase}; stopping subsequent deploys!" >&2
     return 1
   fi
   return 0
+}
+
+mark_remote_lock_done() {
+  if [ -n "$REMOTE_LOCK_IN_FD" ] && [ -n "$REMOTE_LOCK_PID" ] && kill -0 "$REMOTE_LOCK_PID" 2>/dev/null; then
+    printf 'DONE\n' >&8 2>/dev/null || true
+    IFS= read -r -t 5 _ack <&7 2>/dev/null || true
+  fi
 }
 
 probe_node_vip() {
@@ -539,4 +578,5 @@ if [ "$FINAL_HOLDER" != "$ACTIVE_HOLDER" ]; then
   echo "ERROR: STATE_UNCERTAIN — VIP holder changed after active deploy (was=${ACTIVE_HOLDER}, now=${FINAL_HOLDER})!" >&2
   exit 1
 fi
+mark_remote_lock_done
 echo "=== ROLLING SYNC COMPLETE (release=${RELEASE_ID}, order=${STANDBY_NODE}->${ACTIVE_HOLDER}, final_holder=${FINAL_HOLDER}) ==="

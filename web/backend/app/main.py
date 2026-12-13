@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -51,30 +52,34 @@ def create_app(
     main_router = MainRouterCollector(cfg, cmd_runner)
     coord = ClusterCoordinator(cfg, ubuntu, openwrt, main_router, audit)
 
+    events_cache: dict[str, Any] = {"ts": 0.0, "payload": None}
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         await coord.reconcile_on_startup()
         poll_tasks: list[asyncio.Task[Any]] = []
         if enable_background_polling:
-            async def _loop_ubuntu() -> None:
+            async def _safe_loop(interval_fn, coro_fn) -> None:
                 while True:
-                    await asyncio.sleep(cfg.poll_ubuntu_interval)
-                    await ubuntu.collect()
-
-            async def _loop_openwrt() -> None:
-                while True:
-                    await asyncio.sleep(openwrt.current_backoff_interval)
-                    await openwrt.collect()
-
-            async def _loop_merlin() -> None:
-                while True:
-                    await asyncio.sleep(cfg.poll_merlin_interval)
-                    await main_router.collect()
+                    await asyncio.sleep(interval_fn())
+                    try:
+                        await coro_fn()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        # Isolate transient collector errors so polling loop never dies
+                        pass
 
             poll_tasks = [
-                asyncio.create_task(_loop_ubuntu()),
-                asyncio.create_task(_loop_openwrt()),
-                asyncio.create_task(_loop_merlin()),
+                asyncio.create_task(_safe_loop(lambda: cfg.poll_ubuntu_interval, ubuntu.collect)),
+                asyncio.create_task(_safe_loop(lambda: openwrt.current_backoff_interval, openwrt.collect)),
+                asyncio.create_task(
+                    _safe_loop(
+                        lambda: cfg.poll_merlin_interval,
+                        lambda: main_router.collect(expected_vip_mac=coord._expected_vip_mac()),
+                    )
+                ),
+                asyncio.create_task(_safe_loop(lambda: cfg.poll_wan_interval, main_router.collect_wan_probe)),
             ]
         try:
             yield
@@ -99,16 +104,10 @@ def create_app(
             response.headers["X-Content-Type-Options"] = "nosniff"
         return response
 
-    # ------------------------------------------------------------------
-    # Public health endpoint
-    # ------------------------------------------------------------------
     @app.get("/api/health")
     async def api_health() -> dict[str, Any]:
         return {"ok": True, "api_version": API_VERSION}
 
-    # ------------------------------------------------------------------
-    # Auth endpoints
-    # ------------------------------------------------------------------
     @app.post("/api/auth/login")
     async def api_login(body: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
         auth.verify_origin(request, allow_referer_fallback=True)
@@ -116,7 +115,8 @@ def create_app(
         if degraded:
             audit.log("login_client_ip_degraded", result="warn", client_ip=client_ip, detail=reason)
 
-        allowed, limit_reason = auth.rate_limiter.check_allowed(client_ip)
+        # Synchronously reserve rate-limit slot BEFORE awaiting scrypt semaphore (prevents burst bypass!)
+        allowed, limit_reason = auth.rate_limiter.try_reserve(client_ip)
         if not allowed:
             audit.log("login", result="rate_limited", client_ip=client_ip, detail=limit_reason)
             raise HTTPException(
@@ -124,17 +124,19 @@ def create_app(
                 detail="Too many failed login attempts; try again later",
             )
 
-        ok = await auth.verify_password(body.password)
+        ok = False
+        try:
+            ok = await auth.verify_password(body.password)
+        finally:
+            auth.rate_limiter.release_reservation(client_ip, failed=not ok)
+
         if not ok:
-            auth.rate_limiter.record_failure(client_ip)
             audit.log("login", result="failed", client_ip=client_ip)
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
-        # Rotate any existing session on re-login
         old_sid = request.cookies.get(SESSION_COOKIE_NAME)
         if old_sid:
             auth.sessions.revoke(old_sid)
-        auth.rate_limiter.reset_ip(client_ip)
 
         rec = auth.sessions.create(client_ip)
         response.set_cookie(
@@ -171,9 +173,6 @@ def create_app(
             "insecure_lan_http": cfg.web_allow_insecure_lan_http and not cfg.web_cookie_secure,
         }
 
-    # ------------------------------------------------------------------
-    # Cluster observation endpoints
-    # ------------------------------------------------------------------
     @app.get("/api/cluster/status")
     async def api_cluster_status(request: Request) -> dict[str, Any]:
         auth.require_session(request)
@@ -182,6 +181,7 @@ def create_app(
     @app.post("/api/cluster/refresh")
     async def api_cluster_refresh(request: Request) -> dict[str, Any]:
         auth.require_authenticated_post(request)
+        events_cache["ts"] = 0.0
         return await coord.refresh_all(force=False)
 
     @app.get("/api/operations/{op_id}")
@@ -214,15 +214,18 @@ def create_app(
     @app.get("/api/events")
     async def api_events(request: Request) -> dict[str, Any]:
         auth.require_session(request)
+        now = time.monotonic()
+        if events_cache["payload"] is not None and (now - events_cache["ts"]) < 10.0:
+            return events_cache["payload"]
         ka_lines = await ubuntu.fetch_logs("keepalived", lines=20)
-        return {
+        payload = {
             "keepalived_events": ka_lines,
             "audit_events": audit.recent(limit=30),
         }
+        events_cache["ts"] = now
+        events_cache["payload"] = payload
+        return payload
 
-    # ------------------------------------------------------------------
-    # Mutating / active action endpoints
-    # ------------------------------------------------------------------
     @app.post("/api/actions/health-check")
     async def api_health_check(request: Request) -> dict[str, Any]:
         auth.require_authenticated_post(request)
@@ -235,18 +238,21 @@ def create_app(
     async def api_maintenance_enter(request: Request) -> dict[str, Any]:
         auth.require_authenticated_post(request)
         client_ip, _, _ = auth.extract_client_ip(request)
+        events_cache["ts"] = 0.0
         return await coord.start_maintenance_enter(client_ip)
 
     @app.post("/api/actions/maintenance/exit", status_code=status.HTTP_202_ACCEPTED)
     async def api_maintenance_exit(request: Request) -> dict[str, Any]:
         auth.require_authenticated_post(request)
         client_ip, _, _ = auth.extract_client_ip(request)
+        events_cache["ts"] = 0.0
         return await coord.start_maintenance_exit(client_ip)
 
     @app.post("/api/actions/restart", status_code=status.HTTP_202_ACCEPTED)
     async def api_restart(body: RestartRequest, request: Request) -> dict[str, Any]:
         auth.require_authenticated_post(request)
         client_ip, _, _ = auth.extract_client_ip(request)
+        events_cache["ts"] = 0.0
         return await coord.start_restart(
             node=body.node,
             service=body.service,
@@ -254,16 +260,13 @@ def create_app(
             client_ip=client_ip,
         )
 
-    # ------------------------------------------------------------------
-    # Static frontend serving (index.html no-cache, /assets/* immutable)
-    # ------------------------------------------------------------------
     dist_dir = Path(cfg.frontend_dist_dir)
 
     @app.get("/assets/{asset_path:path}")
     async def serve_asset(asset_path: str):
         base = (dist_dir / "assets").resolve()
         target = (base / asset_path).resolve()
-        if not str(target).startswith(str(base)) or not target.is_file():
+        if not target.is_relative_to(base) or not target.is_file():
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
         return FileResponse(
             target,
@@ -276,10 +279,7 @@ def create_app(
             return JSONResponse(status_code=404, content={"detail": "Not Found"})
         index_file = dist_dir / "index.html"
         if not index_file.is_file():
-            return JSONResponse(
-                status_code=404,
-                content={"detail": "Frontend bundle not installed yet"},
-            )
+            return JSONResponse(status_code=404, content={"detail": "Frontend bundle not installed yet"})
         return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
 
     return app

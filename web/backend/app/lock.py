@@ -1,4 +1,4 @@
-"""Cross-process kernel flock and persistent operation state store."""
+"""Cross-process kernel flock (fail-safe fixed inode) and persistent op state store."""
 
 from __future__ import annotations
 
@@ -14,19 +14,34 @@ class ClusterLockBusyError(RuntimeError):
     """Raised when the shared cluster-op.lock is held by another process (Web or CLI)."""
 
 
-class ClusterFlock:
-    """OS-native non-blocking fcntl.flock on a fixed inode (NEVER unlinks/recreates)."""
+class ClusterLockUnavailableError(RuntimeError):
+    """Raised when the pre-created cluster-op.lock does not exist or cannot be opened."""
 
-    def __init__(self, lock_path: str | Path) -> None:
+
+class ClusterFlock:
+    """OS-native non-blocking fcntl.flock on a fixed inode (NEVER unlinks/recreates).
+
+    When `auto_create=False` (production default), opening a missing lock file fails
+    safe instead of creating a mismatched inode.
+    """
+
+    def __init__(self, lock_path: str | Path, *, auto_create: bool = False) -> None:
         self.lock_path = Path(lock_path)
+        self.auto_create = auto_create
         self._fd: int | None = None
 
     def try_acquire(self) -> bool:
         if self._fd is not None:
             return True
-        # Open existing file without unlinking; create only if missing (e.g., dev/test tmpdir)
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(self.lock_path), os.O_RDWR | os.O_CREAT, 0o660)
+        flags = os.O_RDWR | (os.O_CREAT if self.auto_create else 0)
+        if self.auto_create:
+            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(str(self.lock_path), flags, 0o660)
+        except OSError as exc:
+            raise ClusterLockUnavailableError(
+                f"Cannot open shared cluster lock {self.lock_path}: {exc}"
+            ) from exc
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -57,12 +72,25 @@ class ClusterFlock:
         return self._fd is not None
 
 
+BLOCKING_OP_STATUSES = frozenset(
+    {
+        "running",
+        "in_progress",
+        "entering_maintenance",
+        "recovering",
+        "reconciled_unknown",
+        "recovery_unverified",
+        "maintenance_unverified",
+        "uncertain",
+    }
+)
+
+
 class OpStateStore:
     """Small persistent JSON store surviving process and full-host reboot.
 
-    Tracks the latest/active operation so startup reconciliation can detect
-    interrupted operations and enter `reconciled_unknown` until live dual-node
-    probes confirm a clean cluster state.
+    Shared contract with CLI sync_mihomo_config.sh (`source`, `op_id`, `action`,
+    `target`, `status`, `stage`, `updated_at`).
     """
 
     def __init__(self, state_path: str | Path) -> None:
@@ -72,13 +100,19 @@ class OpStateStore:
         if not self.state_path.is_file():
             return None
         try:
-            return json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("status"), str):
+                raise ValueError("invalid op_state schema")
+            return data
+        except (OSError, json.JSONDecodeError, ValueError):
             return {
+                "source": "unknown",
                 "op_id": "corrupted",
                 "action": "unknown",
+                "target": "cluster",
                 "status": "reconciled_unknown",
-                "detail": "Persisted op_state.json unreadable on startup",
+                "stage": "corrupt",
+                "detail": "Persisted op_state.json unreadable or invalid",
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
 

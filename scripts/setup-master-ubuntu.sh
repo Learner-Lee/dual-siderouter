@@ -405,6 +405,10 @@ if getent group dsr-web >/dev/null 2>&1; then
   LOCK_GRP="dsr-web"
 fi
 install -d -o root -g root -m 0755 /var/lib/dual-siderouter
+install -d -o root -g root -m 0755 /var/lib/dual-siderouter/sentinel
+if [ -f /var/lib/dual-siderouter/maintenance ] && [ ! -e /var/lib/dual-siderouter/sentinel/maintenance ]; then
+  mv /var/lib/dual-siderouter/maintenance /var/lib/dual-siderouter/sentinel/maintenance
+fi
 install -d -o root -g "$LOCK_GRP" -m 0750 /var/lib/dual-siderouter/locks
 if [ ! -e /var/lib/dual-siderouter/locks/cluster-op.lock ]; then
   : > /var/lib/dual-siderouter/locks/cluster-op.lock

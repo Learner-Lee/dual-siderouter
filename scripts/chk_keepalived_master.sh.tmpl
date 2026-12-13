@@ -1,3 +1,4 @@
 #!/bin/sh
+[ ! -f /var/lib/dual-siderouter/sentinel/maintenance ] || exit 1
 [ ! -f /var/lib/dual-siderouter/maintenance ] || exit 1
 exec /usr/local/bin/chk_side_router.sh
