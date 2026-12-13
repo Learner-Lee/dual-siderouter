@@ -46,6 +46,7 @@ export function computeUiSafety(input: UiSafetyInput): UiSafetyResult {
     Boolean(cluster) &&
     !offlineOrStale &&
     cluster!.maintenance.safe_to_maintain_ubuntu === true &&
+    !cluster!.active_operation &&
     !cluster!.write_blocked_reason &&
     !cluster!.reconciled_unknown;
 
@@ -76,4 +77,18 @@ export function computeUiSafety(input: UiSafetyInput): UiSafetyResult {
     canExitMaintenance,
     offlineOrStale,
   };
+}
+
+export function getMaintenanceHeaderLabel(
+  cluster: ClusterStatusResponse | null,
+  safety: UiSafetyResult,
+  defaultLabel: string,
+): string {
+  if (cluster?.reconciled_unknown) {
+    return '重启对账未确认';
+  }
+  if (cluster?.cluster_state === 'maintenance_active' && !safety.safeToMaintainUbuntu) {
+    return '维护模式 · 状态待确认';
+  }
+  return defaultLabel;
 }

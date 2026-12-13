@@ -11,7 +11,7 @@ import { api, ApiError, setCsrfToken } from './api';
 import { LoginView } from './components/LoginView';
 import { HealthCheckModal, LogDrawer, RestartModal } from './components/ModalsAndDrawers';
 import { TopologyCards } from './components/TopologyCards';
-import { computeUiSafety } from './safety';
+import { computeUiSafety, getMaintenanceHeaderLabel } from './safety';
 import type {
   ClusterState,
   ClusterStatusResponse,
@@ -287,7 +287,7 @@ export const App: React.FC = () => {
               dual-siderouter
             </span>
             <span className={`px-2.5 py-0.5 rounded-full text-xs font-medium border truncate ${stateMeta.cls}`}>
-              {cluster?.reconciled_unknown ? '重启对账未确认' : stateMeta.label}
+              {getMaintenanceHeaderLabel(cluster, safety, stateMeta.label)}
             </span>
           </div>
 

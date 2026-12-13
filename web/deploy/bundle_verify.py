@@ -27,6 +27,7 @@ from pathlib import Path
 MAX_UNCOMPRESSED_BYTES = 20 * 1024 * 1024  # 20 MiB
 EXPECTED_API_VERSION = "v1"
 VERIFIED_MARKER = ".verified"
+FAILED_MARKER = ".failed"
 PREVIOUS_RECORD = ".previous_verified"
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -162,15 +163,41 @@ def verify_and_extract_bundle(
 
 
 def is_verified_release(rel_dir: Path) -> bool:
-    return rel_dir.is_dir() and (rel_dir / VERIFIED_MARKER).is_file() and (rel_dir / "index.html").is_file()
+    return (
+        rel_dir.is_dir()
+        and (rel_dir / VERIFIED_MARKER).is_file()
+        and not (rel_dir / FAILED_MARKER).exists()
+        and (rel_dir / "index.html").is_file()
+    )
 
 
-def atomic_swap_current(releases_dir: Path, version_dir: Path, current_link: Path) -> Path | None:
-    """Atomically swap `current` symlink to a verified `version_dir` & record `.previous_verified`."""
+def mark_release_failed(releases_dir: Path, rel_name: str | Path, reason: str = "upgrade_failed") -> None:
+    """Disqualify a failed release candidate so rollback_current() can NEVER select it."""
+    rel_path = Path(rel_name)
+    rel_dir = rel_path if rel_path.is_absolute() else (releases_dir / rel_path)
+    if not rel_dir.is_dir():
+        return
+    (rel_dir / VERIFIED_MARKER).unlink(missing_ok=True)
+    (rel_dir / FAILED_MARKER).write_text(f"{reason}\n", encoding="utf-8")
+
+
+def atomic_swap_current(
+    releases_dir: Path,
+    version_dir: Path,
+    current_link: Path,
+    *,
+    record_previous: bool = True,
+) -> Path | None:
+    """Atomically swap `current` symlink to a verified `version_dir` & optionally record `.previous_verified`."""
     if not is_verified_release(version_dir):
         raise ValueError(f"Refusing to activate unverified release: {version_dir}")
     prev_target = Path(os.readlink(current_link)) if current_link.is_symlink() else None
-    if prev_target and is_verified_release(prev_target) and prev_target.resolve() != version_dir.resolve():
+    if (
+        record_previous
+        and prev_target
+        and is_verified_release(prev_target)
+        and prev_target.resolve() != version_dir.resolve()
+    ):
         (releases_dir / PREVIOUS_RECORD).write_text(str(prev_target.resolve()) + "\n", encoding="utf-8")
     tmp_link = releases_dir.parent / f".current.tmp.{os.getpid()}"
     if tmp_link.exists() or tmp_link.is_symlink():

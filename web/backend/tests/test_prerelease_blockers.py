@@ -11,10 +11,12 @@ import sys
 from pathlib import Path
 
 import httpx
+import pytest
 
 from app.auth import hash_password
 from app.collectors.runner import CommandResult
 from app.config import WebSettings, parse_origin_strict
+from app.lock import ClusterFlock
 from app.main import create_app
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -180,6 +182,178 @@ def test_p0a_same_process_concurrent_restart_and_maintenance_blocked(tmp_path: P
     asyncio.run(_run())
 
 
+def test_p0a_cancelled_preflight_releases_flock(tmp_path: Path):
+    settings = _make_settings(tmp_path)
+    runner = BarrierRunner()
+    app = create_app(settings=settings, runner=runner, enable_background_polling=False)
+
+    async def _run():
+        c = app.state.coordinator
+        await c.reconcile_on_startup()
+        runner.entered_status_event = asyncio.Event()
+        runner.release_status_event = asyncio.Event()
+        runner.pause_on_next_status = True
+
+        task = asyncio.create_task(
+            c.start_restart(
+                node="ubuntu",
+                service="mihomo",
+                force_when_peer_unhealthy=False,
+                client_ip="100.64.0.20",
+            )
+        )
+        await asyncio.wait_for(runner.entered_status_event.wait(), timeout=2.0)
+        assert c.flock.is_held is True
+
+        # Cancel while paused inside preflight fresh sampling -> CancelledError (BaseException)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert runner.restart_count == 0
+        assert c.flock._fd is None
+        assert c.flock.is_held is False
+
+        # An independent ClusterFlock MUST be able to acquire the lock file immediately
+        ext_lock = ClusterFlock(settings.cluster_lock_path, auto_create=False)
+        assert ext_lock.try_acquire() is True
+        ext_lock.release()
+
+        # Subsequent normal restart succeeds cleanly
+        rec = await c.start_restart(
+            node="ubuntu",
+            service="mihomo",
+            force_when_peer_unhealthy=False,
+            client_ip="100.64.0.20",
+        )
+        assert rec["status"] == "in_progress"
+        await asyncio.sleep(0.15)
+        assert runner.restart_count == 1
+        assert c.flock._fd is None
+
+    asyncio.run(_run())
+
+
+def test_p0b_cli_in_progress_recovers_only_on_matching_completed_and_lock_release(tmp_path: Path):
+    def _write_cli_state(op_file: Path, *, op_id: str, op_status: str) -> None:
+        op_file.parent.mkdir(parents=True, exist_ok=True)
+        op_file.write_text(
+            json.dumps(
+                {
+                    "source": "cli",
+                    "op_id": op_id,
+                    "action": "cli_sync",
+                    "target": "cluster",
+                    "status": op_status,
+                    "stage": op_status,
+                    "updated_at": "2026-12-14T00:00:00Z",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    # 1. Happy path: CLI holds flock during startup -> writes completed & releases -> refresh clears -> restart succeeds
+    case_ok = tmp_path / "case_ok"
+    settings = _make_settings(case_ok)
+    op_file = Path(settings.op_state_path)
+    _write_cli_state(op_file, op_id="cli-sync-001", op_status="in_progress")
+
+    ext_lock = ClusterFlock(settings.cluster_lock_path, auto_create=False)
+    assert ext_lock.try_acquire() is True
+    runner = BarrierRunner()
+    app = create_app(settings=settings, runner=runner, enable_background_polling=False)
+
+    async def _run_ok():
+        c = app.state.coordinator
+        await c.reconcile_on_startup()
+        assert c.reconciled_unknown is True
+
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+        async with httpx.AsyncClient(transport=transport, base_url=VALID_ORIGIN) as client:
+            csrf = await _login(client)
+
+            # While CLI still holds flock, refresh MUST stay blocked (409)
+            await c.refresh_all(force=True)
+            assert c.reconciled_unknown is True
+            r_busy = await client.post(
+                "/api/actions/restart",
+                json={"node": "ubuntu", "service": "mihomo"},
+                headers={"Origin": VALID_ORIGIN, "X-CSRF-Token": csrf},
+            )
+            assert r_busy.status_code == 409
+
+            # CLI finishes cleanly: writes completed (same op_id) and releases flock
+            _write_cli_state(op_file, op_id="cli-sync-001", op_status="completed")
+            ext_lock.release()
+
+            # Fresh refresh clears reconciled_unknown WITHOUT overwriting CLI's completed record
+            await c.refresh_all(force=True)
+            assert c.reconciled_unknown is False
+            persisted = json.loads(op_file.read_text(encoding="utf-8"))
+            assert persisted["source"] == "cli"
+            assert persisted["op_id"] == "cli-sync-001"
+            assert persisted["status"] == "completed"
+
+            # Next normal restart succeeds
+            r_ok = await client.post(
+                "/api/actions/restart",
+                json={"node": "ubuntu", "service": "mihomo"},
+                headers={"Origin": VALID_ORIGIN, "X-CSRF-Token": csrf},
+            )
+            assert r_ok.status_code == 202
+            await asyncio.sleep(0.15)
+            assert runner.restart_count == 1
+
+    try:
+        asyncio.run(_run_ok())
+    finally:
+        ext_lock.release()
+
+    # 2. Negative cases: uncertain, missing, corrupt, changed op_id MUST all stay blocked (409)!
+    for neg_case in ("uncertain", "missing", "corrupt", "changed_op_id"):
+        case_dir = tmp_path / f"neg_{neg_case}"
+        s_neg = _make_settings(case_dir)
+        of_neg = Path(s_neg.op_state_path)
+        _write_cli_state(of_neg, op_id="cli-sync-orig", op_status="in_progress")
+        el = ClusterFlock(s_neg.cluster_lock_path, auto_create=False)
+        assert el.try_acquire() is True
+        r_neg = BarrierRunner()
+        a_neg = create_app(settings=s_neg, runner=r_neg, enable_background_polling=False)
+
+        async def _run_neg():
+            c = a_neg.state.coordinator
+            await c.reconcile_on_startup()
+            assert c.reconciled_unknown is True
+
+            if neg_case == "uncertain":
+                _write_cli_state(of_neg, op_id="cli-sync-orig", op_status="uncertain")
+            elif neg_case == "missing":
+                of_neg.unlink()
+            elif neg_case == "corrupt":
+                of_neg.write_text("{broken-json", encoding="utf-8")
+            elif neg_case == "changed_op_id":
+                _write_cli_state(of_neg, op_id="cli-sync-different", op_status="completed")
+            el.release()
+
+            await c.refresh_all(force=True)
+            assert c.reconciled_unknown is True, f"{neg_case} must NOT auto-clear reconciled_unknown"
+
+            transport = httpx.ASGITransport(app=a_neg, client=("127.0.0.1", 50000))
+            async with httpx.AsyncClient(transport=transport, base_url=VALID_ORIGIN) as client:
+                csrf = await _login(client)
+                resp = await client.post(
+                    "/api/actions/restart",
+                    json={"node": "ubuntu", "service": "mihomo"},
+                    headers={"Origin": VALID_ORIGIN, "X-CSRF-Token": csrf},
+                )
+                assert resp.status_code == 409, f"{neg_case} must keep writes blocked with 409"
+
+        try:
+            asyncio.run(_run_neg())
+        finally:
+            el.release()
+
+
 def test_p0b_cli_uncertain_never_auto_cleared_and_requires_explicit_confirm(tmp_path: Path):
     settings = _make_settings(tmp_path)
     op_file = Path(settings.op_state_path)
@@ -335,11 +509,15 @@ def test_p0f_real_upgrade_commit_and_rollback_routine(tmp_path: Path):
     assert m is not None, "setup-web-ubuntu.sh missing BEGIN_UPGRADE_COMMIT block"
     commit_block = m.group(1)
 
-    def run_sim(fail_mode: str) -> tuple[subprocess.CompletedProcess, Path]:
-        sim = tmp_path / f"upg_{fail_mode}"
+    sys.path.insert(0, str(REPO_ROOT / "web/deploy"))
+    import bundle_verify
+
+    def run_sim(fail_mode: str, *, with_v0: bool = False) -> tuple[subprocess.CompletedProcess, Path]:
+        suffix = f"{fail_mode}_{'v0' if with_v0 else 'nov0'}"
+        sim = tmp_path / f"upg_{suffix}"
         sbin = sim / "bin"
         sbin.mkdir(parents=True)
-        for d in (
+        dirs = [
             "opt/dual-siderouter-web/backend",
             "opt/dual-siderouter-web/backend.new.r2",
             "opt/dual-siderouter-web/releases/v1",
@@ -350,16 +528,25 @@ def test_p0f_real_upgrade_commit_and_rollback_routine(tmp_path: Path):
             "etc/systemd/system",
             "etc/dual-siderouter",
             "rtmp/deploy",
-        ):
+        ]
+        if with_v0:
+            dirs.append("opt/dual-siderouter-web/releases/v0")
+        for d in dirs:
             (sim / d).mkdir(parents=True)
 
         # Previous live state
         (sim / "opt/dual-siderouter-web/backend/version.txt").write_text("BACKEND_V1")
         (sim / "opt/dual-siderouter-web/backend.new.r2/version.txt").write_text("BACKEND_V2")
-        for v in ("v1", "v2"):
+        versions = ("v0", "v1", "v2") if with_v0 else ("v1", "v2")
+        for v in versions:
             (sim / f"opt/dual-siderouter-web/releases/{v}/index.html").write_text(f"UI_{v}")
             (sim / f"opt/dual-siderouter-web/releases/{v}/.verified").write_text("{}\n")
         os.symlink(str(sim / "opt/dual-siderouter-web/releases/v1"), str(sim / "opt/dual-siderouter-web/current"))
+        if with_v0:
+            (sim / "opt/dual-siderouter-web/releases/.previous_verified").write_text(
+                str((sim / "opt/dual-siderouter-web/releases/v0").resolve()) + "\n",
+                encoding="utf-8",
+            )
         (sim / "opt/dual-siderouter-web/deploy/bundle_verify.py").write_text(
             (REPO_ROOT / "web/deploy/bundle_verify.py").read_text(encoding="utf-8")
         )
@@ -375,13 +562,14 @@ def test_p0f_real_upgrade_commit_and_rollback_routine(tmp_path: Path):
 
         def mkstub(name: str, body: str) -> None:
             p = sbin / name
-            p.write_text("#!/bin/sh\n" + body + "\n")
+            p.write_text("#!/usr/bin/env bash\n" + body + "\n")
             p.chmod(0o755)
 
         mkstub("sleep", "exit 0")
         mkstub("chown", "exit 0")
         mkstub("install", 'cp "${@: -2}"')
         rcnt = sim / "restart.cnt"
+        ccnt = sim / "curl.cnt"
         mkstub(
             "systemctl",
             f'''
@@ -396,6 +584,7 @@ exit 0
         mkstub(
             "curl",
             f'''
+cc=$(cat "{ccnt}" 2>/dev/null || echo 0); cc=$((cc+1)); echo "$cc" > "{ccnt}"
 c=$(cat "{rcnt}" 2>/dev/null || echo 0)
 if [ "$c" -eq 1 ] && [ "{fail_mode}" = "health_bad_json" ]; then
   echo '{{"ok": false}}'
@@ -424,13 +613,67 @@ exit 0
         r = subprocess.run(["bash", "-c", harness], env=dict(os.environ, PATH=f"{sbin}:{os.environ['PATH']}"), text=True, capture_output=True)
         return r, sim
 
+    # 1. Fault-injection with ONLY v1 + failed v2: verify each fault point reached & rollback_current NEVER picks v2!
     for mode in ("swap_fail", "restart_fail", "health_bad_json"):
-        r, sim = run_sim(mode)
+        r, sim = run_sim(mode, with_v0=False)
         assert r.returncode != 0, f"{mode} should exit non-zero"
         assert "UPGRADE_ROLLBACK_OK" in r.stderr, f"{mode} missing UPGRADE_ROLLBACK_OK: {r.stderr}"
         assert (sim / "opt/dual-siderouter-web/backend/version.txt").read_text() == "BACKEND_V1"
-        assert (sim / "opt/dual-siderouter-web/current").resolve() == (sim / "opt/dual-siderouter-web/releases/v1").resolve()
+        rel_dir = sim / "opt/dual-siderouter-web/releases"
+        cur_link = sim / "opt/dual-siderouter-web/current"
+        assert cur_link.resolve() == (rel_dir / "v1").resolve()
         assert (sim / "usr/local/bin/dsr-web-helper").read_text() == "HELPER_V1"
 
-    r_fail, _ = run_sim("rollback_fail")
+        # Assert exact fault point was reached
+        if mode == "swap_fail":
+            assert int((sim / "restart.cnt").read_text().strip()) == 1  # only rollback restart
+            assert not (sim / "curl.cnt").exists()
+        elif mode == "restart_fail":
+            assert int((sim / "restart.cnt").read_text().strip()) == 2  # failed upgrade + rollback
+            assert not (sim / "curl.cnt").exists()
+        elif mode == "health_bad_json":
+            assert int((sim / "restart.cnt").read_text().strip()) == 2
+            assert int((sim / "curl.cnt").read_text().strip()) >= 1
+
+        # Failed candidate v2 MUST be marked .failed, NOT .verified, and NOT recorded in .previous_verified!
+        assert (rel_dir / "v2/.failed").is_file(), f"{mode}: v2/.failed missing"
+        assert not (rel_dir / "v2/.verified").exists(), f"{mode}: v2/.verified must be removed"
+        prev_rec = rel_dir / ".previous_verified"
+        if prev_rec.is_file():
+            assert "v2" not in prev_rec.read_text(encoding="utf-8")
+
+        # Manual rollback_current() MUST fail cleanly and leave current == v1 (never roll forward to failed v2!)
+        with pytest.raises(ValueError):
+            bundle_verify.rollback_current(rel_dir, cur_link)
+        assert cur_link.resolve() == (rel_dir / "v1").resolve()
+
+    # 2. Fault-injection with v0 + v1 + failed v2: manual rollback_current() MUST roll back to v0 (NOT v2!)
+    for mode in ("restart_fail", "health_bad_json"):
+        r, sim = run_sim(mode, with_v0=True)
+        assert r.returncode != 0 and "UPGRADE_ROLLBACK_OK" in r.stderr
+        rel_dir = sim / "opt/dual-siderouter-web/releases"
+        cur_link = sim / "opt/dual-siderouter-web/current"
+        assert cur_link.resolve() == (rel_dir / "v1").resolve()
+        assert (rel_dir / "v2/.failed").is_file()
+        assert (rel_dir / ".previous_verified").read_text(encoding="utf-8").strip() == str((rel_dir / "v0").resolve())
+
+        rolled = bundle_verify.rollback_current(rel_dir, cur_link)
+        assert rolled.resolve() == (rel_dir / "v0").resolve()
+        assert cur_link.resolve() == (rel_dir / "v0").resolve()
+
+    # 3. Positive test: clean v1 -> v2 upgrade succeeds, records .previous_verified == v1, and manual rollback restores v1
+    r_ok, sim_ok = run_sim("clean_upgrade", with_v0=False)
+    assert r_ok.returncode == 0, f"clean_upgrade failed: {r_ok.stderr}"
+    assert "WEB_SETUP_STARTED_HEALTHY" in r_ok.stdout
+    rel_ok = sim_ok / "opt/dual-siderouter-web/releases"
+    cur_ok = sim_ok / "opt/dual-siderouter-web/current"
+    assert cur_ok.resolve() == (rel_ok / "v2").resolve()
+    assert (sim_ok / "opt/dual-siderouter-web/backend/version.txt").read_text() == "BACKEND_V2"
+    assert (rel_ok / ".previous_verified").read_text(encoding="utf-8").strip() == str((rel_ok / "v1").resolve())
+    rolled_ok = bundle_verify.rollback_current(rel_ok, cur_ok)
+    assert rolled_ok.resolve() == (rel_ok / "v1").resolve()
+    assert cur_ok.resolve() == (rel_ok / "v1").resolve()
+
+    # 4. Rollback itself fails -> UPGRADE_ROLLBACK_FAILED
+    r_fail, _ = run_sim("rollback_fail", with_v0=False)
     assert r_fail.returncode != 0 and "UPGRADE_ROLLBACK_FAILED" in r_fail.stderr

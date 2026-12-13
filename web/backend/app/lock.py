@@ -48,7 +48,7 @@ class ClusterFlock:
         except BlockingIOError:
             os.close(fd)
             return False
-        except Exception:
+        except BaseException:
             os.close(fd)
             raise
         self._fd = fd

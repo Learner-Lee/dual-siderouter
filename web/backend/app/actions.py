@@ -51,6 +51,7 @@ class ClusterCoordinator:
         self._last_op: dict[str, Any] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.reconciled_unknown: bool = False
+        self._pending_cli_op_id: str | None = None
         self._last_refresh_mono: float = 0.0
 
     def _stale_windows(self) -> tuple[float, float]:
@@ -93,12 +94,16 @@ class ClusterCoordinator:
         if not self._last_op and not self.reconciled_unknown:
             return
 
-        # Never auto-clear CLI-originated uncertain / in_progress states
-        if (self._last_op or {}).get("source") == "cli" and (self._last_op or {}).get("status") in BLOCKING_OP_STATUSES:
+        # Never auto-clear CLI-originated uncertain / non-pending blocking states
+        if (
+            self._pending_cli_op_id is None
+            and (self._last_op or {}).get("source") == "cli"
+            and (self._last_op or {}).get("status") in BLOCKING_OP_STATUSES
+        ):
             self.reconciled_unknown = True
             return
 
-        # Acquire non-blocking flock before mutating op_state.json (skip if busy)
+        # Acquire non-blocking flock before inspecting/mutating op_state.json (skip if busy)
         try:
             acquired = self.flock.try_acquire()
         except ClusterLockUnavailableError:
@@ -108,6 +113,34 @@ class ClusterCoordinator:
 
         try:
             persisted = self.op_store.load()
+            if self.reconciled_unknown and self._pending_cli_op_id is not None:
+                if not persisted or persisted.get("op_id") == "corrupted":
+                    if persisted:
+                        self._last_op = persisted
+                    self._pending_cli_op_id = None
+                    return
+                self._last_op = persisted
+                ev = self.evaluate(ignore_reconciled=True)
+                unique_healthy_holder = (
+                    (u.vip_held is True and o.vip_held is False and u.healthy is True)
+                    or (o.vip_held is True and u.vip_held is False and o.healthy is True)
+                )
+                if (
+                    persisted.get("source") == "cli"
+                    and persisted.get("action") == "cli_sync"
+                    and persisted.get("op_id") == self._pending_cli_op_id
+                    and persisted.get("status") == "completed"
+                    and ev.cluster_state in ("normal", "maintenance_active", "failover")
+                    and unique_healthy_holder
+                ):
+                    # Preserve CLI's completed record untouched; clear in-memory block only
+                    self.reconciled_unknown = False
+                    self._pending_cli_op_id = None
+                    return
+                if persisted.get("status") == "uncertain" or persisted.get("op_id") != self._pending_cli_op_id:
+                    self._pending_cli_op_id = None
+                return
+
             if not persisted:
                 return
             self._last_op = persisted
@@ -196,14 +229,18 @@ class ClusterCoordinator:
 
         st = persisted.get("status", "")
         if st in BLOCKING_OP_STATUSES:
-            # P0-B: NEVER auto-clear CLI-originated in_progress/uncertain records!
+            # P0-B: NEVER auto-clear CLI uncertain; track cli_sync in_progress by op_id for lock-verified completion
             if persisted.get("source") == "cli":
                 self.reconciled_unknown = True
+                if persisted.get("action") == "cli_sync" and st == "in_progress" and persisted.get("op_id"):
+                    self._pending_cli_op_id = str(persisted["op_id"])
+                else:
+                    self._pending_cli_op_id = None
                 self.audit.log(
                     "startup_reconcile",
                     result="unknown",
                     op_id=persisted.get("op_id"),
-                    detail=f"CLI op status={st!r} retained for explicit admin confirmation",
+                    detail=f"CLI op status={st!r} retained pending completion/confirmation",
                 )
                 return
 
@@ -385,7 +422,7 @@ class ClusterCoordinator:
                 self.openwrt.collect(force_fresh=True),
             )
             return self.evaluate()
-        except Exception:
+        except BaseException:
             self.flock.release()
             raise
 
@@ -454,7 +491,7 @@ class ClusterCoordinator:
                     },
                 )
             rec = self._create_locked_op("maintenance_enter", "cluster", client_ip)
-        except Exception:
+        except BaseException:
             self.flock.release()
             raise
 
@@ -518,7 +555,7 @@ class ClusterCoordinator:
                     },
                 )
             rec = self._create_locked_op("maintenance_exit", "cluster", client_ip)
-        except Exception:
+        except BaseException:
             self.flock.release()
             raise
 
@@ -618,7 +655,7 @@ class ClusterCoordinator:
                     )
 
             rec = self._create_locked_op(f"restart:{node}:{service}", f"{node}:{service}", client_ip)
-        except Exception:
+        except BaseException:
             self.flock.release()
             raise
 
@@ -712,6 +749,7 @@ class ClusterCoordinator:
             persisted["updated_at"] = _now_iso()
             self._last_op = persisted
             self.reconciled_unknown = False
+            self._pending_cli_op_id = None
             self.op_store.save(persisted)
             self.audit.log(
                 "reconcile_confirm",

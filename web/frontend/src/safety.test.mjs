@@ -3,17 +3,19 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 // Compile and import the REAL production src/safety.ts (zero duplicated logic!)
+const frontendDir = fileURLToPath(new URL('..', import.meta.url));
 const outDir = mkdtempSync(join(tmpdir(), 'dsr-safety-'));
 let computeUiSafety;
+let getMaintenanceHeaderLabel;
 try {
   execFileSync(
-    resolve('node_modules/.bin/tsc'),
+    join(frontendDir, 'node_modules/.bin/tsc'),
     [
-      resolve('src/safety.ts'),
+      join(frontendDir, 'src/safety.ts'),
       '--outDir',
       outDir,
       '--module',
@@ -28,6 +30,7 @@ try {
   );
   const mod = await import(pathToFileURL(join(outDir, 'safety.js')).href);
   computeUiSafety = mod.computeUiSafety;
+  getMaintenanceHeaderLabel = mod.getMaintenanceHeaderLabel;
 } finally {
   rmSync(outDir, { recursive: true, force: true });
 }
@@ -87,4 +90,28 @@ test('Scenario 12 (real src/safety.ts): network error, failed Safari visibilityc
   });
   assert.equal(staleRes.safeToMaintainUbuntu, false);
   assert.equal(staleRes.writeDisabled, true);
+
+  // Active operation running during maintenance_active MUST also hide safeToMaintainUbuntu & safe header label
+  const activeOpCluster = makeMaintenanceActiveCluster();
+  activeOpCluster.active_operation = { op_id: 'op-123', action: 'restart:openwrt:mosdns', status: 'running' };
+  const activeOpRes = computeUiSafety({
+    cluster: activeOpCluster,
+    fetchError: null,
+    visibilityRefreshing: false,
+    visibilityFailed: false,
+  });
+  assert.equal(activeOpRes.safeToMaintainUbuntu, false);
+  assert.equal(activeOpRes.writeDisabled, true);
+
+  const defaultMaintLabel = '维护模式 · 已安全切至 OpenWrt';
+  assert.equal(getMaintenanceHeaderLabel(healthyMaint, ok, defaultMaintLabel), defaultMaintLabel);
+  for (const [c, res] of [
+    [healthyMaint, netErr],
+    [healthyMaint, visFail],
+    [staleCluster, staleRes],
+    [activeOpCluster, activeOpRes],
+  ]) {
+    const lbl = getMaintenanceHeaderLabel(c, res, defaultMaintLabel);
+    assert.ok(!lbl.includes('已安全') && !lbl.includes('可安全维护'), `Unexpected safe header label: ${lbl}`);
+  }
 });

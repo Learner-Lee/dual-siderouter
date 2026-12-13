@@ -64,9 +64,11 @@ validate_dsr_env
 DL_PROXY="${CLI_DOWNLOAD_PROXY:-${DOWNLOAD_PROXY:-}}"
 
 # Whole-value validation rejecting control chars / newlines in FRONTEND_VERSION and DL_PROXY
-python3 - "$FRONTEND_VERSION" "$DL_PROXY" <<'PYINP'
+# Pass DL_PROXY via stdin (never Python argv) so proxy credentials do not appear in ps output.
+printf '%s' "$DL_PROXY" | python3 -c '
 import re, sys
-ver, proxy = sys.argv[1], sys.argv[2]
+ver = sys.argv[1]
+proxy = sys.stdin.read()
 if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?", ver):
     raise SystemExit(f"ERROR: invalid --frontend-version {ver!r} (expected semver like v1.0.0)")
 if proxy:
@@ -74,7 +76,7 @@ if proxy:
         raise SystemExit("ERROR: --download-proxy / DOWNLOAD_PROXY contains control chars or whitespace")
     if not re.match(r"^(https?|socks5h?)://", proxy):
         raise SystemExit("ERROR: --download-proxy must start with http://, https://, socks5://, or socks5h://")
-PYINP
+' "$FRONTEND_VERSION"
 
 if [ "$MODE" = "apply" ]; then
   reject_placeholders_for_apply ""
@@ -129,11 +131,12 @@ cp "${TMP_DIR}/dsr-backup-agent.sh" "${TMP_DIR}/dsr-merlin-ro.sh" "${TMP_DIR}/st
 if [ -n "$DL_PROXY" ]; then
   (
     umask 077
-    python3 - "$DL_PROXY" "${TMP_DIR}/stage/deploy/curl.proxy.cfg" <<'PYPRX'
+    printf '%s' "$DL_PROXY" | python3 -c '
 import json, sys
-with open(sys.argv[2], "w", encoding="utf-8") as f:
-    f.write(f"proxy = {json.dumps(sys.argv[1])}\n")
-PYPRX
+proxy = sys.stdin.read()
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write(f"proxy = {json.dumps(proxy)}\n")
+' "${TMP_DIR}/stage/deploy/curl.proxy.cfg"
   )
 fi
 
@@ -301,7 +304,13 @@ mkdir -p "$BK_CFG"
 IS_UPGRADE=0
 HAD_PREV_BE=0
 PREV_CURRENT=""
+PREV_VERIFIED_FILE="/opt/dual-siderouter-web/releases/.previous_verified"
+HAD_ORIG_PREV_VERIFIED=0
 [ -L /opt/dual-siderouter-web/current ] && PREV_CURRENT="$(readlink /opt/dual-siderouter-web/current)"
+if [ -f "$PREV_VERIFIED_FILE" ]; then
+  cp -a "$PREV_VERIFIED_FILE" "$BK_CFG/previous_verified"
+  HAD_ORIG_PREV_VERIFIED=1
+fi
 [ -d /opt/dual-siderouter-web/backend ] && IS_UPGRADE=1
 [ -f /usr/local/bin/dsr-web-helper ] && cp -a /usr/local/bin/dsr-web-helper "$BK_CFG/dsr-web-helper"
 [ -f /etc/sudoers.d/dsr-web ] && cp -a /etc/sudoers.d/dsr-web "$BK_CFG/dsr-web.sudoers"
@@ -314,14 +323,33 @@ rollback_upgrade() {
     rm -rf /opt/dual-siderouter-web/backend || rb_ok=0
     mv "$PREV_BE" /opt/dual-siderouter-web/backend || rb_ok=0
   fi
+  if [ -n "${TARGET_REL:-}" ] && [ -d "${TARGET_REL:-}" ]; then
+    python3 - "$TARGET_REL" <<'PYFAIL' || rb_ok=0
+from pathlib import Path
+import sys
+sys.path.insert(0, "/opt/dual-siderouter-web/deploy")
+from bundle_verify import mark_release_failed
+mark_release_failed(Path("/opt/dual-siderouter-web/releases"), Path(sys.argv[1]).name)
+PYFAIL
+  fi
   if [ -n "$PREV_CURRENT" ] && [ -d "$PREV_CURRENT" ]; then
     python3 - "$PREV_CURRENT" <<'PYRB' || rb_ok=0
 from pathlib import Path
 import sys
 sys.path.insert(0, "/opt/dual-siderouter-web/deploy")
 from bundle_verify import atomic_swap_current
-atomic_swap_current(Path("/opt/dual-siderouter-web/releases"), Path(sys.argv[1]), Path("/opt/dual-siderouter-web/current"))
+atomic_swap_current(
+    Path("/opt/dual-siderouter-web/releases"),
+    Path(sys.argv[1]),
+    Path("/opt/dual-siderouter-web/current"),
+    record_previous=False,
+)
 PYRB
+  fi
+  if [ "$HAD_ORIG_PREV_VERIFIED" -eq 1 ] && [ -f "$BK_CFG/previous_verified" ]; then
+    cp -a "$BK_CFG/previous_verified" "$PREV_VERIFIED_FILE" || rb_ok=0
+  else
+    rm -f "$PREV_VERIFIED_FILE" || rb_ok=0
   fi
   [ -f "$BK_CFG/dsr-web-helper" ] && { cp -a "$BK_CFG/dsr-web-helper" /usr/local/bin/dsr-web-helper || rb_ok=0; }
   [ -f "$BK_CFG/dsr-web.sudoers" ] && { cp -a "$BK_CFG/dsr-web.sudoers" /etc/sudoers.d/dsr-web || rb_ok=0; }
