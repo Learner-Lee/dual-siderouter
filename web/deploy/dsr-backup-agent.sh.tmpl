@@ -26,7 +26,7 @@ case "${SSH_ORIGINAL_COMMAND:-}" in
     pidof clash_meta >/dev/null 2>&1 && OC_UP=1
     MOS_UP=0
     pidof mosdns >/dev/null 2>&1 && MOS_UP=1
-    printf '{"node":"openwrt","vip_held":%s,"healthy":%s,"services":{"keepalived":"%s","openclash":"%s","mosdns":"%s"}}\n' \
+    printf '{"node":"openwrt","vip_held":%s,"healthy":%s,"services":{"keepalived":"%s","openclash":"%s","mosdns":"%s"} }\n' \
       "$([ "$VIP_HELD" -eq 1 ] && echo true || echo false)" \
       "$([ "$HEALTHY" -eq 1 ] && echo true || echo false)" \
       "$([ "$KA_UP" -eq 1 ] && echo active || echo inactive)" \

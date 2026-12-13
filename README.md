@@ -111,6 +111,15 @@ cp configs/custom.example.yaml configs/custom.yaml
 
 ---
 
+## Web 控制台（可选模块）
+
+项目内置轻量级、浅色极简风 Web 控制台 [`web/`](web/README.md)（FastAPI 单 Worker + React/Vite/Tailwind），支持：
+- 三列实时拓扑总览（可选只读主路由 + Ubuntu 主 + OpenWrt 备）、一键双机逐项体检、脱敏只读日志抽屉与审计日志；
+- **一键维护模式**（持久化维护哨兵 + Keepalived `init_fail` + 与 CLI 共享 `flock` 互斥锁），平滑将 VIP 交接给 OpenWrt 后安全维护 Ubuntu；
+- 默认 `127.0.0.1:8088` + `tailscale serve` 零证书真 HTTPS，适配桌面浏览器与 iPhone Safari。详见 [web/README.md](web/README.md)。
+
+---
+
 ## 文档索引
 
 - [架构深度解析与数据流设计](docs/architecture.md)

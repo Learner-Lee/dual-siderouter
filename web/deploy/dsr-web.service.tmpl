@@ -1,0 +1,27 @@
+[Unit]
+Description=dual-siderouter Web Control Plane (FastAPI + Uvicorn single-worker)
+After=network-online.target mihomo.service mosdns.service keepalived.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dsr-web
+Group=dsr-web
+WorkingDirectory=/opt/dual-siderouter-web/backend
+Environment=DSR_WEB_ENV=/etc/dual-siderouter/web.env
+EnvironmentFile=/etc/dual-siderouter/web.env
+ExecStart=/opt/dual-siderouter-web/venv/bin/uvicorn app.main:create_app --factory --host ${WEB_BIND_HOST} --port ${WEB_PORT} --workers 1
+Restart=on-failure
+RestartSec=3
+
+# Hardening (NoNewPrivileges=no is required solely for exact sudoers dsr-web-helper invocation)
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=no
+RuntimeDirectory=dual-siderouter-web
+RuntimeDirectoryMode=0700
+ReadWritePaths=/run/dual-siderouter-web /var/log/dual-siderouter-web /var/lib/dual-siderouter/locks /var/lib/dual-siderouter/web-state
+
+[Install]
+WantedBy=multi-user.target
