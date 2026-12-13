@@ -139,6 +139,7 @@ try:
         DSR_NODE_ROLE="master" render_template "{repo}/scripts/chk_side_router.sh.tmpl" "{render_dir}/chk-master.sh"
         DSR_NODE_ROLE="backup" render_template "{repo}/scripts/chk_side_router.sh.tmpl" "{render_dir}/chk-backup.sh"
         render_template "{repo}/scripts/ha-status.sh.tmpl" "{render_dir}/ha-status.sh"
+        build_master_mihomo_candidate "{custom_yaml}" "{render_dir}/mihomo-master.yaml"
     """)
     r = run(["bash", "-c", render_sh])
     check(r.returncode == 0, f"custom /23 render failed: {r.stderr}")
@@ -149,6 +150,23 @@ try:
     mos_txt = open(f"{render_dir}/mosdns.yaml").read()
     chk_m = open(f"{render_dir}/chk-master.sh").read()
     chk_b = open(f"{render_dir}/chk-backup.sh").read()
+    mih_cfg = yaml.safe_load(open(f"{render_dir}/mihomo-master.yaml"))
+    mos_cfg = yaml.safe_load(mos_txt)
+
+    check(mih_cfg.get("keep-alive-idle") == 600 and mih_cfg.get("keep-alive-interval") == 15,
+          f"master mihomo missing keep-alive 600/15: {mih_cfg.get('keep-alive-idle')}/{mih_cfg.get('keep-alive-interval')}")
+    check("external-ui" not in mih_cfg, "master mihomo should not force external-ui by default")
+
+    plugins_by_tag = {p.get("tag"): p for p in mos_cfg.get("plugins", [])}
+    check(plugins_by_tag["lazy_cache"]["args"].get("lazy_cache_ttl") == 86400, "mosdns lazy_cache_ttl != 86400")
+    rem_ups = plugins_by_tag["forward_remote"]["args"].get("upstreams", [])
+    rem_addrs = {u.get("addr") for u in rem_ups}
+    check(rem_addrs == {"tls://8.8.8.8", "tls://1.1.1.1"}, f"mosdns forward_remote addrs mismatch: {rem_addrs}")
+    check(all(u.get("socks5") == "127.0.0.1:7891" and u.get("enable_pipeline") is False for u in rem_ups),
+          f"mosdns forward_remote socks5/enable_pipeline mismatch: {rem_ups}")
+    seq_execs = [s.get("exec") for s in plugins_by_tag["main_sequence"]["args"]]
+    check(seq_execs.index("$local_hosts") < seq_execs.index("$lazy_cache"),
+          "mosdns local_hosts must run before lazy_cache")
 
     check("10.20.1.2/23 dev ens18" in ka_m, "master keepalived missing /23 VIP_PREFIX or ens18")
     check("10.20.1.2/23 dev br-lan" in ka_b, "backup keepalived missing /23 VIP_PREFIX or br-lan")
@@ -156,6 +174,8 @@ try:
     check("tproxy to :7895 accept" in nft_txt and "tproxy ip to 127.0.0.1:7895" not in nft_txt, "nftables TPROXY syntax incorrect")
     check("socket transparent 1 meta mark set 0x1 accept" in nft_txt, "missing socket transparent 1 rule")
     check("udp dport 53 return" in nft_txt, "missing udp dport 53 return before TPROXY")
+    check("chain forward {" in nft_txt and "tcp flags syn tcp option maxseg size set rt mtu" in nft_txt,
+          "nftables missing forward chain TCPMSS clamping")
     check("Tailscale bypass disabled" in nft_txt and "tcp dport 443 return" not in nft_txt, "ENABLE_TAILSCALE_BYPASS=false not honored in nftables")
     check("Tailscale nftset disabled" in mos_txt and "nftset ip,mihomo_nat" not in mos_txt, "ENABLE_TAILSCALE_BYPASS=false not honored in mosdns")
     check('NODE_ROLE="master"' in chk_m and 'NODE_ROLE="backup"' in chk_b, "chk_side_router.sh role baking failed")

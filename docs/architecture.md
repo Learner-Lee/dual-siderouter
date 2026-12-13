@@ -23,7 +23,10 @@
 - **独立开机服务 `mihomo-nftables.service`**：依赖 `network-online.target` 与 `mihomo-tproxy-route.service`，启动顺序位于 `mosdns`/`mihomo`/`keepalived` 之前，开机自动加载 `/etc/nftables.d/mihomo.conf` 且绝不执行 `flush ruleset`。
 - **TCP 用 `REDIRECT :7892`**：在 `table ip mihomo_nat` 的 `prerouting` 中限定 `iifname "{{MASTER_IFACE}}"`，避免误伤其他接口或破坏 macOS/Tailscale TUN。
 - **UDP 用 `TPROXY :7895`**：在 `table ip mihomo` 的 `prerouting` 顶部放置 `socket transparent 1 meta mark set 0x1 accept` 与 `udp dport 53 return`（确保 LAN DNS 请求不被 mangle 截胡而正常到达 `mihomo_nat`），对海外 `UDP/443` QUIC 执行 `reject`，最终执行 `tproxy to :7895 accept`。
-- **单臂显式 SNAT**：`oifname "{{MASTER_IFACE}}" ip saddr {{LAN_SUBNET}} ip daddr != {{LAN_SUBNET}} snat to {{MASTER_IP}}`，确保出向源地址为底座 IP 而非浮动 VIP，杜绝不对称路由丢包。
+- **单臂显式 SNAT 与 TCPMSS 钳制**：`oifname "{{MASTER_IFACE}}" ip saddr {{LAN_SUBNET}} ip daddr != {{LAN_SUBNET}} snat to {{MASTER_IP}}`，确保出向源地址为底座 IP 而非浮动 VIP，杜绝不对称路由丢包；同时在 `table ip mihomo` 的 `forward` 链启用 `tcp flags syn tcp option maxseg size set rt mtu`，消除 PPPoE（MTU 1492）场景下的 PMTU 黑洞。
+- **低抖动连接与解析调优**：
+  - Mihomo 启用 `keep-alive-idle: 600` 与 `keep-alive-interval: 15`，保持上游活跃连接池，显著降低网页子资源等短连接尾延迟。
+  - MosDNS v5 将 `local_hosts` 置于 `lazy_cache` 之前（确保本地探活域名永不被陈旧缓存），`lazy_cache_ttl: 86400`（24 小时乐观缓存），并将海外 `forward_remote` 设为 DoT（`tls://8.8.8.8` + `tls://1.1.1.1`，`enable_pipeline: false`）直走本地 `socks5: 127.0.0.1:7891`，避免 HTTP/2 DoH 长连接在上游抖动时集体 `EOF` 卡顿。
 
 ## 4. Tailscale 兼容性设计
 

@@ -58,12 +58,12 @@ plugins:
     args:
       concurrent: 2
       upstreams:
-        - addr: "https://1.1.1.1/dns-query"
-          dial_addr: "1.1.1.1:443"
+        - addr: "tls://8.8.8.8"
+          enable_pipeline: false
           socks5: "127.0.0.1:7891"
           idle_timeout: 30
-        - addr: "https://8.8.8.8/dns-query"
-          dial_addr: "8.8.8.8:443"
+        - addr: "tls://1.1.1.1"
+          enable_pipeline: false
           socks5: "127.0.0.1:7891"
           idle_timeout: 30
 

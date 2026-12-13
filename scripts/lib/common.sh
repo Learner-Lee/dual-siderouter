@@ -347,6 +347,8 @@ log-level: warning
 ipv6: false
 unified-delay: true
 tcp-concurrent: true
+keep-alive-idle: 600
+keep-alive-interval: 15
 external-controller: {api_listen}
 secret: "__KEEP_SECRET__"
 profile:
