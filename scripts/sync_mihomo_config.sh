@@ -152,19 +152,19 @@ acquire_remote_cluster_lock() {
   remote_cmd+='if [ -f "$OP_STATE" ]; then '
   remote_cmd+='ST_RES="$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); s=str(d.get(\"status\",\"\")); print(\"BLOCKED:\"+s if s in (\"running\",\"in_progress\",\"reconciled_unknown\",\"recovery_unverified\",\"maintenance_unverified\",\"uncertain\",\"entering_maintenance\",\"recovering\") else \"OK\")" "$OP_STATE" 2>/dev/null || echo CORRUPT)"; '
   remote_cmd+='if [ "$ST_RES" != "OK" ]; then echo "WEB_OP_BLOCKED:${ST_RES}"; exit 12; fi; fi; '
-  remote_cmd+='write_state() { python3 -c "import json,os,sys,datetime; p=sys.argv[1]; st=sys.argv[2]; stage=sys.argv[3]; rel=sys.argv[4]; d={\"source\":\"cli\",\"op_id\":\"cli-\"+rel,\"action\":\"cli_sync\",\"target\":\"cluster\",\"status\":st,\"stage\":stage,\"release_id\":rel,\"updated_at\":datetime.datetime.now(datetime.timezone.utc).isoformat()}; t=p+\".tmp\"; open(t,\"w\").write(json.dumps(d)); os.replace(t,p)" "$OP_STATE" "$1" "$2" "$REL"; }; '
-  remote_cmd+='write_state "in_progress" "locked"; '
+  remote_cmd+='write_state() { python3 -c "import json,os,sys,tempfile,datetime; p=sys.argv[1]; st=sys.argv[2]; stage=sys.argv[3]; rel=sys.argv[4]; d={\"source\":\"cli\",\"op_id\":\"cli-\"+rel,\"action\":\"cli_sync\",\"target\":\"cluster\",\"status\":st,\"stage\":stage,\"release_id\":rel,\"updated_at\":datetime.datetime.now(datetime.timezone.utc).isoformat()}; dr=os.path.dirname(p) or \".\"; fd,tmp=tempfile.mkstemp(prefix=\".op_state.\",dir=dr); os.chmod(tmp,0o644); os.write(fd,(json.dumps(d)+\"\\n\").encode()); os.fsync(fd); os.close(fd); os.replace(tmp,p)" "$OP_STATE" "$1" "$2" "$REL"; }; '
+  remote_cmd+='if ! write_state "in_progress" "locked"; then echo WRITE_STATE_FAILED; exit 13; fi; '
   remote_cmd+='echo LOCK_ACQUIRED; '
   remote_cmd+='FINAL_DONE=0; '
   remote_cmd+='while IFS= read -r cmd; do '
   remote_cmd+='  case "$cmd" in '
   remote_cmd+='    PING) echo PONG ;; '
-  remote_cmd+='    STAGE:*) write_state "in_progress" "${cmd#STAGE:}"; echo STAGE_OK ;; '
-  remote_cmd+='    DONE) write_state "completed" "done"; FINAL_DONE=1; echo DONE_OK; break ;; '
-  remote_cmd+='    ABORT:*) write_state "uncertain" "${cmd#ABORT:}"; FINAL_DONE=1; echo ABORT_OK; break ;; '
+  remote_cmd+='    STAGE:*) if write_state "in_progress" "${cmd#STAGE:}"; then echo STAGE_OK; else echo WRITE_STATE_FAILED; exit 14; fi ;; '
+  remote_cmd+='    DONE) if write_state "completed" "done"; then FINAL_DONE=1; echo DONE_OK; break; else echo WRITE_STATE_FAILED; exit 15; fi ;; '
+  remote_cmd+='    ABORT:*) write_state "uncertain" "${cmd#ABORT:}" || true; FINAL_DONE=1; echo ABORT_OK; break ;; '
   remote_cmd+='  esac; '
   remote_cmd+='done; '
-  remote_cmd+='if [ "$FINAL_DONE" -eq 0 ]; then write_state "uncertain" "lock_channel_closed"; fi; exit 0'
+  remote_cmd+='if [ "$FINAL_DONE" -eq 0 ]; then write_state "uncertain" "lock_channel_closed" || true; fi; exit 0'
 
   # Background keepalive SSH process holding exclusive flock on Ubuntu host
   ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
@@ -230,10 +230,25 @@ verify_remote_lock_alive() {
 }
 
 mark_remote_lock_done() {
-  if [ -n "$REMOTE_LOCK_IN_FD" ] && [ -n "$REMOTE_LOCK_PID" ] && kill -0 "$REMOTE_LOCK_PID" 2>/dev/null; then
-    printf 'DONE\n' >&8 2>/dev/null || true
-    IFS= read -r -t 5 _ack <&7 2>/dev/null || true
+  if [ -z "$REMOTE_LOCK_IN_FD" ] || [ -z "$REMOTE_LOCK_PID" ] || ! kill -0 "$REMOTE_LOCK_PID" 2>/dev/null; then
+    echo "ERROR: STATE_UNCERTAIN — remote lock channel dead before DONE acknowledgement!" >&2
+    return 1
   fi
+  if ! printf 'DONE\n' >&8 2>/dev/null; then
+    echo "ERROR: STATE_UNCERTAIN — failed sending DONE to remote lock channel!" >&2
+    return 1
+  fi
+  local ack=""
+  if ! IFS= read -r -t 10 ack <&7; then
+    echo "ERROR: STATE_UNCERTAIN — timed out waiting for DONE_OK acknowledgement!" >&2
+    return 1
+  fi
+  ack="$(printf '%s' "$ack" | tr -d '\r\n')"
+  if [ "$ack" != "DONE_OK" ]; then
+    echo "ERROR: STATE_UNCERTAIN — unexpected DONE acknowledgement '${ack}' (expected DONE_OK)!" >&2
+    return 1
+  fi
+  return 0
 }
 
 probe_node_vip() {

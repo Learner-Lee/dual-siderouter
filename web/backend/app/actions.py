@@ -81,49 +81,88 @@ class ClusterCoordinator:
         return None
 
     def _maybe_clear_unverified_states(self) -> None:
-        """Clear reconciled_unknown or recovery_unverified ONLY when a fresh dual-node
-        probe proves the exact target steady state is satisfied."""
+        """Clear Web-originated unverified states ONLY inside a non-blocking flock
+        after re-verifying op_state.json identity and exact dual-node steady state.
+        NEVER auto-clears `source == "cli"` records (requires explicit admin confirm)."""
         u = self.ubuntu.snapshot
         o = self.openwrt.snapshot
         both_fresh = u.reachable and o.reachable and (u.vip_held is not None) and (o.vip_held is not None)
         if not both_fresh:
             return
 
-        # Clear recovery_unverified ONLY when sentinel==False, ubuntu holds VIP, openwrt does not, ubuntu healthy
-        if self._last_op and self._last_op.get("status") == "recovery_unverified":
-            if (u.maintenance_sentinel is False) and (u.vip_held is True) and (o.vip_held is False) and (u.healthy is True):
-                self._last_op["status"] = "completed"
-                self._last_op["detail"] = "Confirmed Ubuntu reclaimed VIP cleanly"
-                self._last_op["updated_at"] = _now_iso()
-                self.op_store.save(self._last_op)
+        if not self._last_op and not self.reconciled_unknown:
+            return
 
-        if self.reconciled_unknown:
-            action = (self._last_op or {}).get("action", "")
-            cleared = False
-            if action == "maintenance_exit":
-                cleared = (
+        # Never auto-clear CLI-originated uncertain / in_progress states
+        if (self._last_op or {}).get("source") == "cli" and (self._last_op or {}).get("status") in BLOCKING_OP_STATUSES:
+            self.reconciled_unknown = True
+            return
+
+        # Acquire non-blocking flock before mutating op_state.json (skip if busy)
+        try:
+            acquired = self.flock.try_acquire()
+        except ClusterLockUnavailableError:
+            return
+        if not acquired:
+            return
+
+        try:
+            persisted = self.op_store.load()
+            if not persisted:
+                return
+            self._last_op = persisted
+            src = persisted.get("source", "")
+            st = persisted.get("status", "")
+            act = persisted.get("action", "")
+            if src == "cli" and st in BLOCKING_OP_STATUSES:
+                self.reconciled_unknown = True
+                return
+
+            # P0-C: Delayed enter-maintenance handover reconciliation
+            if act == "maintenance_enter" and st in ("maintenance_unverified", "in_progress", "reconciled_unknown"):
+                if (
+                    (u.maintenance_sentinel is True)
+                    and (u.vip_held is False)
+                    and (o.vip_held is True)
+                    and (o.healthy is True)
+                    and (o.services.get("keepalived") == "active")
+                ):
+                    persisted["status"] = "completed"
+                    persisted["stage"] = "completed"
+                    persisted["detail"] = "Confirmed delayed OpenWrt VIP handover; maintenance active"
+                    persisted["updated_at"] = _now_iso()
+                    self.op_store.save(persisted)
+                    self.reconciled_unknown = False
+                    return
+
+            # Clear recovery_unverified ONLY when sentinel==False, ubuntu holds VIP, openwrt does not, ubuntu healthy
+            if act == "maintenance_exit" and st in ("recovery_unverified", "reconciled_unknown"):
+                if (
                     (u.maintenance_sentinel is False)
                     and (u.vip_held is True)
                     and (o.vip_held is False)
                     and (u.healthy is True)
-                )
-            elif action == "maintenance_enter":
-                cleared = (
-                    (u.maintenance_sentinel is True)
-                    and (o.vip_held is True)
-                    and (u.vip_held is False)
-                    and (o.healthy is True)
-                )
-            else:
+                ):
+                    persisted["status"] = "completed"
+                    persisted["stage"] = "completed"
+                    persisted["detail"] = "Confirmed Ubuntu reclaimed VIP cleanly"
+                    persisted["updated_at"] = _now_iso()
+                    self.op_store.save(persisted)
+                    self.reconciled_unknown = False
+                    return
+
+            # Generic Web-originated reconciled_unknown (non-CLI, non-maintenance)
+            if self.reconciled_unknown and st == "reconciled_unknown" and src != "cli" and act not in ("maintenance_enter", "maintenance_exit"):
                 ev = self.evaluate(ignore_reconciled=True)
-                cleared = ev.cluster_state in ("normal", "maintenance_active", "failover")
-            if cleared:
-                self.reconciled_unknown = False
-                if self._last_op and self._last_op.get("status") == "reconciled_unknown":
-                    self._last_op["status"] = "reconciled_ok"
-                    self._last_op["detail"] = "Confirmed clean dual-node state after reconciliation"
-                    self._last_op["updated_at"] = _now_iso()
-                    self.op_store.save(self._last_op)
+                if ev.cluster_state in ("normal", "maintenance_active", "failover"):
+                    persisted["status"] = "reconciled_ok"
+                    persisted["stage"] = "reconciled_ok"
+                    persisted["detail"] = "Confirmed clean dual-node state after reconciliation"
+                    persisted["updated_at"] = _now_iso()
+                    self.op_store.save(persisted)
+                    self.reconciled_unknown = False
+        finally:
+            self.flock.release()
 
     async def refresh_all(self, *, force: bool = False) -> dict[str, Any]:
         now = time.monotonic()
@@ -157,50 +196,85 @@ class ClusterCoordinator:
 
         st = persisted.get("status", "")
         if st in BLOCKING_OP_STATUSES:
-            u = self.ubuntu.snapshot
-            o = self.openwrt.snapshot
-            action = persisted.get("action", "")
-            both_fresh = u.reachable and o.reachable and (u.vip_held is not None) and (o.vip_held is not None)
+            # P0-B: NEVER auto-clear CLI-originated in_progress/uncertain records!
+            if persisted.get("source") == "cli":
+                self.reconciled_unknown = True
+                self.audit.log(
+                    "startup_reconcile",
+                    result="unknown",
+                    op_id=persisted.get("op_id"),
+                    detail=f"CLI op status={st!r} retained for explicit admin confirmation",
+                )
+                return
 
             if st in ("recovery_unverified", "maintenance_unverified"):
-                # Keep explicit unverified status unless exact recovery condition is now met
                 self._maybe_clear_unverified_states()
                 return
 
-            confirmed = False
-            if both_fresh and persisted.get("op_id") != "corrupted":
-                if action == "maintenance_exit":
-                    confirmed = (
-                        (u.maintenance_sentinel is False)
-                        and (u.vip_held is True)
-                        and (o.vip_held is False)
-                        and (u.healthy is True)
-                    )
-                elif action == "maintenance_enter":
-                    confirmed = (
-                        (u.maintenance_sentinel is True)
-                        and (o.vip_held is True)
-                        and (u.vip_held is False)
-                        and (o.healthy is True)
-                    )
-
-            if confirmed:
-                persisted["status"] = "completed"
-                persisted["detail"] = f"Reconciled clean on startup for {action}"
-                persisted["updated_at"] = _now_iso()
-                self.reconciled_unknown = False
-            else:
-                persisted["status"] = "reconciled_unknown"
-                persisted["detail"] = f"Interrupted op '{action}' unconfirmed on startup; writes blocked"
-                persisted["updated_at"] = _now_iso()
+            # Acquire non-blocking flock before touching op_state.json
+            try:
+                got_lock = self.flock.try_acquire()
+            except ClusterLockUnavailableError:
+                got_lock = False
+            if not got_lock:
                 self.reconciled_unknown = True
-            self.op_store.save(persisted)
-            self.audit.log(
-                "startup_reconcile",
-                result="unknown" if self.reconciled_unknown else "ok",
-                op_id=persisted.get("op_id"),
-                detail=persisted["detail"],
-            )
+                return
+
+            try:
+                # Re-read under lock to verify same (op_id, source, status)
+                cur = self.op_store.load()
+                if not cur or cur.get("op_id") != persisted.get("op_id") or cur.get("status") != st:
+                    self._last_op = cur
+                    return
+                if cur.get("source") == "cli":
+                    self.reconciled_unknown = True
+                    return
+
+                u = self.ubuntu.snapshot
+                o = self.openwrt.snapshot
+                action = cur.get("action", "")
+                both_fresh = u.reachable and o.reachable and (u.vip_held is not None) and (o.vip_held is not None)
+
+                confirmed = False
+                if both_fresh and cur.get("op_id") != "corrupted":
+                    if action == "maintenance_exit":
+                        confirmed = (
+                            (u.maintenance_sentinel is False)
+                            and (u.vip_held is True)
+                            and (o.vip_held is False)
+                            and (u.healthy is True)
+                        )
+                    elif action == "maintenance_enter":
+                        confirmed = (
+                            (u.maintenance_sentinel is True)
+                            and (o.vip_held is True)
+                            and (u.vip_held is False)
+                            and (o.healthy is True)
+                            and (o.services.get("keepalived") == "active")
+                        )
+
+                if confirmed:
+                    cur["status"] = "completed"
+                    cur["stage"] = "completed"
+                    cur["detail"] = f"Reconciled clean on startup for {action}"
+                    cur["updated_at"] = _now_iso()
+                    self.reconciled_unknown = False
+                else:
+                    cur["status"] = "reconciled_unknown"
+                    cur["stage"] = "reconciled_unknown"
+                    cur["detail"] = f"Interrupted op '{action}' unconfirmed on startup; writes blocked"
+                    cur["updated_at"] = _now_iso()
+                    self.reconciled_unknown = True
+                self._last_op = cur
+                self.op_store.save(cur)
+                self.audit.log(
+                    "startup_reconcile",
+                    result="unknown" if self.reconciled_unknown else "ok",
+                    op_id=cur.get("op_id"),
+                    detail=cur["detail"],
+                )
+            finally:
+                self.flock.release()
 
     def evaluate(self, *, ignore_reconciled: bool = False) -> ClusterEvaluation:
         u_stale, o_stale = self._stale_windows()
@@ -594,6 +668,61 @@ class ClusterCoordinator:
 
         self._spawn_bg(_run())
         return rec
+
+    async def confirm_reconcile(self, client_ip: str) -> dict[str, Any]:
+        """Explicit admin confirmation endpoint to clear CLI `uncertain` or `reconciled_unknown`
+        ONLY after acquiring flock and verifying a fresh clean dual-node steady state."""
+        active = self.get_active_op()
+        if active is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "operation_in_progress", "message": "Cannot confirm reconcile while an operation is active"},
+            )
+        try:
+            self.flock.acquire_or_raise()
+        except ClusterLockBusyError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"code": "lock_busy", "message": str(exc)}) from exc
+        except ClusterLockUnavailableError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"code": "lock_unavailable", "message": str(exc)}) from exc
+
+        try:
+            await asyncio.gather(
+                self.ubuntu.collect(force_fresh=True),
+                self.openwrt.collect(force_fresh=True),
+            )
+            await self.main_router.collect(expected_vip_mac=self._expected_vip_mac())
+            ev = self.evaluate(ignore_reconciled=True)
+            if ev.cluster_state not in ("normal", "maintenance_active", "failover"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": ev.cluster_state,
+                        "message": f"Cannot confirm reconcile while cluster_state={ev.cluster_state}",
+                    },
+                )
+            persisted = self.op_store.load() or {
+                "source": "web",
+                "op_id": f"reconcile-{secrets.token_hex(4)}",
+                "action": "reconcile_confirm",
+                "target": "cluster",
+            }
+            persisted["status"] = "reconciled_confirmed"
+            persisted["stage"] = "confirmed"
+            persisted["detail"] = f"Admin confirmed clean dual-node state ({ev.cluster_state})"
+            persisted["updated_at"] = _now_iso()
+            self._last_op = persisted
+            self.reconciled_unknown = False
+            self.op_store.save(persisted)
+            self.audit.log(
+                "reconcile_confirm",
+                result="ok",
+                client_ip=client_ip,
+                op_id=persisted.get("op_id"),
+                detail=persisted["detail"],
+            )
+            return self.get_status_payload()
+        finally:
+            self.flock.release()
 
     async def shutdown(self) -> None:
         for task in list(self._bg_tasks):

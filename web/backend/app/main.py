@@ -36,6 +36,10 @@ class RestartRequest(BaseModel):
     force_when_peer_unhealthy: bool = False
 
 
+class ConfirmReconcileRequest(BaseModel):
+    confirm_verified: bool = False
+
+
 def create_app(
     *,
     settings: WebSettings | None = None,
@@ -247,6 +251,18 @@ def create_app(
         client_ip, _, _ = auth.extract_client_ip(request)
         events_cache["ts"] = 0.0
         return await coord.start_maintenance_exit(client_ip)
+
+    @app.post("/api/actions/reconcile/confirm")
+    async def api_reconcile_confirm(body: ConfirmReconcileRequest, request: Request) -> dict[str, Any]:
+        auth.require_authenticated_post(request)
+        if not body.confirm_verified:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="confirm_verified must be true to clear reconciled_unknown / CLI uncertain state",
+            )
+        client_ip, _, _ = auth.extract_client_ip(request)
+        events_cache["ts"] = 0.0
+        return await coord.confirm_reconcile(client_ip)
 
     @app.post("/api/actions/restart", status_code=status.HTTP_202_ACCEPTED)
     async def api_restart(body: RestartRequest, request: Request) -> dict[str, Any]:

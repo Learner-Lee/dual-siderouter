@@ -531,6 +531,7 @@ export const App: React.FC = () => {
         <RestartModal
           node={restartNode}
           status={cluster}
+          writeDisabled={writeDisabled}
           onClose={() => setRestartNode(null)}
           onStarted={(opId) => {
             setTrackedOp({ op_id: opId, action: `restart:${restartNode}`, status: 'running' });

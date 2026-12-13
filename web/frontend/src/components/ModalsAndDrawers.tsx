@@ -16,9 +16,10 @@ const LOG_SERVICES_BY_NODE: Record<PhysicalNodeId, string[]> = {
 export const RestartModal: React.FC<{
   node: PhysicalNodeId;
   status: ClusterStatusResponse;
+  writeDisabled: boolean;
   onClose: () => void;
   onStarted: (opId: string) => void;
-}> = ({ node, status, onClose, onStarted }) => {
+}> = ({ node, status, writeDisabled, onClose, onStarted }) => {
   const services = SERVICES_BY_NODE[node];
   const [service, setService] = useState(services[0]);
   const [forceOverride, setForceOverride] = useState(false);
@@ -28,6 +29,7 @@ export const RestartModal: React.FC<{
   const target = status.nodes[node];
   const peer = status.nodes[node === 'ubuntu' ? 'openwrt' : 'ubuntu'];
   const hardBlocked =
+    writeDisabled ||
     status.cluster_state === 'split_brain' ||
     status.cluster_state === 'unknown' ||
     status.reconciled_unknown ||

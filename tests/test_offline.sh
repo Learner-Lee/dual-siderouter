@@ -322,6 +322,8 @@ try:
                         sys.stdout.write("PONG\\n")
                         sys.stdout.flush()
                     elif w == "DONE":
+                        if mode == "DROP_ON_DONE":
+                            sys.exit(1)
                         cur_st = json.load(open(st_path))
                         cur_st["op_state"] = "completed"
                         json.dump(cur_st, open(st_path, "w"))
@@ -369,6 +371,56 @@ try:
 
     r, d = run_mock(["HAS_VIP", "HAS_VIP", "HAS_VIP"], ["NO_VIP", "NO_VIP", "NO_VIP"], lock_mode="DROP_ON_SECOND_PING")
     check(r.returncode != 0 and d == ["BACKUP"] and "STATE_UNCERTAIN" in r.stderr, f"PING drop between nodes did not halt active deploy: {r.stderr} {d}")
+
+    r, d = run_mock(["HAS_VIP", "HAS_VIP", "HAS_VIP"], ["NO_VIP", "NO_VIP", "NO_VIP"], lock_mode="DROP_ON_DONE")
+    check(r.returncode != 0 and "STATE_UNCERTAIN" in r.stderr and "ROLLING SYNC COMPLETE" not in r.stdout,
+          f"Missing DONE_OK ACK did not fail with STATE_UNCERTAIN: rc={r.returncode} out={r.stdout} err={r.stderr}")
+
+    # Scenario 9b: Execute REAL remote lock protocol logic from sync_mihomo_config.sh locally!
+    m_rcmd = re.search(r"local remote_cmd\n(.*?)\n\s*# Background keepalive SSH", sync_src, re.S)
+    check(m_rcmd is not None, "Could not extract remote_cmd from sync_mihomo_config.sh")
+    real_lock_sim = os.path.join(tmp, "real_lock_sim")
+    os.makedirs(real_lock_sim)
+    # Stub flock on macOS (uses real Python fcntl.flock)
+    flock_stub = os.path.join(mock_bin, "flock")
+    with open(flock_stub, "w") as f:
+        f.write("#!/bin/sh\nexit 0\n")
+    os.chmod(flock_stub, 0o755)
+    real_op_state = os.path.join(real_lock_sim, "op_state.json")
+    real_lock_file = os.path.join(real_lock_sim, "cluster-op.lock")
+    real_sentinel = os.path.join(real_lock_sim, "maintenance")
+    real_legacy = os.path.join(real_lock_sim, "legacy_maint")
+    builder_sh = (
+        f'CLUSTER_LOCK_FILE="{real_lock_file}"\n'
+        f'MAINTENANCE_SENTINEL="{real_sentinel}"\n'
+        f'LEGACY_SENTINEL="{real_legacy}"\n'
+        f'WEB_OP_STATE_FILE="{real_op_state}"\n'
+        f'RELEASE_ID="rel-real-1"\n'
+        + m_rcmd.group(1).replace("local remote_cmd", "remote_cmd=''")
+        + '\nprintf "%s" "$remote_cmd"\n'
+    )
+    rcmd_out = run(["bash", "-c", builder_sh]).stdout
+    env_lock = dict(os.environ, PATH=mock_bin + ":" + os.environ["PATH"])
+    # 1) Normal PING -> PONG -> DONE -> DONE_OK -> op_state.json == completed
+    r_rl = run(["sh", "-c", rcmd_out], env=env_lock, input_text="PING\nDONE\n")
+    check(r_rl.returncode == 0 and "LOCK_ACQUIRED" in r_rl.stdout and "PONG" in r_rl.stdout and "DONE_OK" in r_rl.stdout,
+          f"Real remote lock protocol normal flow failed: {r_rl.stdout} {r_rl.stderr}")
+    check(json.load(open(real_op_state))["status"] == "completed", "Real lock protocol did not write completed")
+    # 2) Unexpected EOF before DONE -> real script writes status == uncertain!
+    r_rl2 = run(["sh", "-c", rcmd_out], env=env_lock, input_text="PING\n")
+    check(json.load(open(real_op_state))["status"] == "uncertain",
+          f"Real lock protocol did not write uncertain on channel drop: {open(real_op_state).read()}")
+    # 3) Subsequent lock attempt sees status == uncertain and rejects WEB_OP_BLOCKED:BLOCKED:uncertain!
+    r_rl3 = run(["sh", "-c", rcmd_out], env=env_lock, input_text="")
+    check(r_rl3.returncode == 12 and "WEB_OP_BLOCKED:BLOCKED:uncertain" in r_rl3.stdout,
+          f"Real lock protocol did not block on uncertain op_state: rc={r_rl3.returncode} out={r_rl3.stdout}")
+    # 4) op_state.json write failure (unwritable dir) -> WRITE_STATE_FAILED & never LOCK_ACQUIRED!
+    bad_op_state = os.path.join(real_lock_sim, "nonexistent_dir/op_state.json")
+    os.unlink(real_op_state)
+    rcmd_bad = rcmd_out.replace(real_op_state, bad_op_state).replace('mkdir -p "$(dirname "$LOCK_FILE")" "$(dirname "$OP_STATE")"', 'mkdir -p "$(dirname "$LOCK_FILE")"')
+    r_rl4 = run(["sh", "-c", rcmd_bad], env=env_lock, input_text="")
+    check(r_rl4.returncode == 13 and "WRITE_STATE_FAILED" in r_rl4.stdout and "LOCK_ACQUIRED" not in r_rl4.stdout,
+          f"Real lock protocol did not fail fast on op_state write error: rc={r_rl4.returncode} out={r_rl4.stdout}")
 
     r, d = run_mock(["HAS_VIP"], ["HAS_VIP"])
     check(r.returncode != 0 and d == [] and "SPLIT-BRAIN" in r.stderr, "split-brain not aborted")

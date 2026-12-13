@@ -55,22 +55,30 @@ if [ "$USE_EXAMPLE_ENV" -eq 1 ] && [ "$MODE" != "dry-run" ]; then
   exit 2
 fi
 
-if ! printf '%s' "$FRONTEND_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
-  echo "ERROR: invalid --frontend-version '${FRONTEND_VERSION}' (expected semver like v1.0.0)" >&2
-  exit 2
-fi
-
 load_dsr_env
 require_vars LAN_SUBNET MAIN_ROUTER_IP VIP VRRP_VRID VRRP_AUTH_PASS \
   MASTER_IP MASTER_IFACE MASTER_SSH MASTER_PRIORITY MASTER_PREEMPT_DELAY \
   BACKUP_IP BACKUP_IFACE BACKUP_SSH BACKUP_PRIORITY HEALTH_PROBE_DOMAIN
 validate_dsr_env
 
+DL_PROXY="${CLI_DOWNLOAD_PROXY:-${DOWNLOAD_PROXY:-}}"
+
+# Whole-value validation rejecting control chars / newlines in FRONTEND_VERSION and DL_PROXY
+python3 - "$FRONTEND_VERSION" "$DL_PROXY" <<'PYINP'
+import re, sys
+ver, proxy = sys.argv[1], sys.argv[2]
+if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?", ver):
+    raise SystemExit(f"ERROR: invalid --frontend-version {ver!r} (expected semver like v1.0.0)")
+if proxy:
+    if any(ord(c) < 32 or ord(c) == 127 for c in proxy) or any(c.isspace() for c in proxy):
+        raise SystemExit("ERROR: --download-proxy / DOWNLOAD_PROXY contains control chars or whitespace")
+    if not re.match(r"^(https?|socks5h?)://", proxy):
+        raise SystemExit("ERROR: --download-proxy must start with http://, https://, socks5://, or socks5h://")
+PYINP
+
 if [ "$MODE" = "apply" ]; then
   reject_placeholders_for_apply ""
 fi
-
-DL_PROXY="${CLI_DOWNLOAD_PROXY:-${DOWNLOAD_PROXY:-}}"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -89,11 +97,11 @@ if [ "$MODE" = "dry-run" ]; then
   echo "[dry-run] Rendered all Web control-plane & remote agent artifacts:"
   ls -lh "${TMP_DIR}"
   echo "[dry-run] On --apply, this script will:"
-  echo "  1. Pre-check required Ubuntu commands (python3, venv, sudo, visudo, ssh, logrotate) & existing Keepalived HA (chk_keepalived_master.sh + init_fail)."
-  echo "  2. Enforce permissions: /var/lib/dual-siderouter/sentinel (root:root 0755), locks (root:dsr-web 0750, cluster-op.lock 0660 fixed inode), keys (root:dsr-web 0750), venv (umask 022, a+rX)."
-  echo "  3. Stage & verify backend + dsr-web import check + visudo -cf + bundle_verify.py BEFORE swapping live backend & current symlink (auto-restore on /api/health failure)."
-  echo "  4. Export rendered dsr-backup-agent.sh & dsr-merlin-ro.sh into /opt/dual-siderouter-web/agents/ and generate dedicated SSH keys if absent."
-  echo "  5. Distinguish WEB_SETUP_NEEDS_CONFIG (placeholder web.env) vs WEB_SETUP_STARTED_HEALTHY."
+  echo "  1. Pre-check required Ubuntu commands & existing Keepalived HA (chk_keepalived_master.sh must reference /var/lib/dual-siderouter/sentinel/maintenance + init_fail BEFORE touching any sentinel)."
+  echo "  2. Stage & verify backend, venv (umask 022, a+rX, dsr-web import check), visudo -cf, and frontend bundle BEFORE mutating live files."
+  echo "  3. Atomically commit backend, current symlink, helper/sudoers/service, restart dsr-web, and verify configured WEB_BIND_HOST:WEB_PORT /api/health JSON ok=true."
+  echo "  4. On any commit/restart/health failure, auto-rollback ALL live artifacts and print UPGRADE_ROLLBACK_OK or UPGRADE_ROLLBACK_FAILED."
+  echo "  5. Distinguish WEB_SETUP_NEEDS_CONFIG vs WEB_SETUP_STARTED_HEALTHY."
   exit 0
 fi
 
@@ -111,7 +119,6 @@ systemctl restart dsr-web'
   exit 0
 fi
 
-# Package backend + deploy + rendered remote agents (+ optional local dist bundle & 0600 curl proxy config)
 mkdir -p "${TMP_DIR}/stage/backend" "${TMP_DIR}/stage/deploy" "${TMP_DIR}/stage/agents"
 cp -R "${REPO_ROOT}/web/backend/app" "${TMP_DIR}/stage/backend/"
 cp "${REPO_ROOT}/web/backend/requirements.txt" "${TMP_DIR}/stage/backend/"
@@ -120,7 +127,14 @@ cp "${TMP_DIR}/dsr-web-helper" "${TMP_DIR}/dsr-web.sudoers" "${TMP_DIR}/dsr-web.
 cp "${TMP_DIR}/dsr-backup-agent.sh" "${TMP_DIR}/dsr-merlin-ro.sh" "${TMP_DIR}/stage/agents/"
 
 if [ -n "$DL_PROXY" ]; then
-  (umask 077; printf 'proxy = "%s"\n' "$DL_PROXY" > "${TMP_DIR}/stage/deploy/curl.proxy.cfg")
+  (
+    umask 077
+    python3 - "$DL_PROXY" "${TMP_DIR}/stage/deploy/curl.proxy.cfg" <<'PYPRX'
+import json, sys
+with open(sys.argv[2], "w", encoding="utf-8") as f:
+    f.write(f"proxy = {json.dumps(sys.argv[1])}\n")
+PYPRX
+  )
 fi
 
 HAS_LOCAL_BUNDLE=0
@@ -154,8 +168,8 @@ REMOTE_HEAD
   cat <<'REMOTE_BODY'
 tar -C "$RTMP" -xzf "$RTMP/deploy.tar.gz"
 
-# 1. Pre-flight dependency & existing HA compatibility checks
-for cmd in python3 sudo visudo ssh ssh-keygen logrotate; do
+# 1. Pre-flight dependency checks
+for cmd in python3 sudo visudo ssh ssh-keygen logrotate curl; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "ERROR: required command missing on Ubuntu host: $cmd" >&2
     exit 1
@@ -163,16 +177,23 @@ for cmd in python3 sudo visudo ssh ssh-keygen logrotate; do
 done
 python3 -m venv --help >/dev/null 2>&1 || { echo "ERROR: python3-venv is required on Ubuntu host" >&2; exit 1; }
 
+# --- BEGIN_HA_WRAPPER_CHECK ---
+# 2. Pre-flight existing HA compatibility BEFORE touching legacy sentinel!
 if [ ! -x /usr/local/bin/chk_side_router.sh ] || [ ! -f /etc/keepalived/keepalived.conf ]; then
-  echo "ERROR: Ubuntu HA base stack not found (/usr/local/bin/chk_side_router.sh or /etc/keepalived/keepalived.conf); run setup-master-ubuntu.sh first!" >&2
+  echo "ERROR: Ubuntu HA base stack not found (/usr/local/bin/chk_side_router.sh or /etc/keepalived/keepalived.conf); run ./scripts/setup-master-ubuntu.sh --apply first!" >&2
   exit 1
 fi
 if ! grep -Fq "chk_keepalived_master.sh" /etc/keepalived/keepalived.conf || ! grep -Fq "init_fail" /etc/keepalived/keepalived.conf; then
-  echo "ERROR: /etc/keepalived/keepalived.conf is missing chk_keepalived_master.sh or init_fail! Upgrade Master HA via setup-master-ubuntu.sh before installing Web." >&2
+  echo "ERROR: /etc/keepalived/keepalived.conf is missing chk_keepalived_master.sh or init_fail! Run ./scripts/setup-master-ubuntu.sh --apply first." >&2
   exit 1
 fi
+if [ ! -x /usr/local/bin/chk_keepalived_master.sh ] || ! grep -Fq '/var/lib/dual-siderouter/sentinel/maintenance' /usr/local/bin/chk_keepalived_master.sh; then
+  echo "ERROR: /usr/local/bin/chk_keepalived_master.sh does not support /var/lib/dual-siderouter/sentinel/maintenance! Run ./scripts/setup-master-ubuntu.sh --apply first (legacy sentinel left untouched)." >&2
+  exit 1
+fi
+# --- END_HA_WRAPPER_CHECK ---
 
-# 2. Create non-root dsr-web user & enforce exact directory/file permissions
+# 3. Create non-root dsr-web user & enforce exact directory/file permissions
 id -u dsr-web >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin -M dsr-web
 install -d -o root -g root -m 0755 /var/lib/dual-siderouter
 install -d -o root -g root -m 0755 /var/lib/dual-siderouter/sentinel
@@ -208,15 +229,13 @@ install -d -o root -g root -m 0755 /opt/dual-siderouter-web /opt/dual-siderouter
 install -o root -g root -m 0755 "$RTMP/agents/dsr-backup-agent.sh" /opt/dual-siderouter-web/agents/dsr-backup-agent.sh
 install -o root -g root -m 0755 "$RTMP/agents/dsr-merlin-ro.sh" /opt/dual-siderouter-web/agents/dsr-merlin-ro.sh
 
-# 3. Validate sudoers & install root helper
+# 4. Validate sudoers, stage backend + venv (umask 022) & verify frontend bundle BEFORE any live mutation
 visudo -cf "$RTMP/deploy/dsr-web.sudoers"
-install -o root -g root -m 0755 "$RTMP/deploy/dsr-web-helper" /usr/local/bin/dsr-web-helper
-install -o root -g root -m 0440 "$RTMP/deploy/dsr-web.sudoers" /etc/sudoers.d/dsr-web
 install -o root -g root -m 0755 "$RTMP/deploy/bundle_verify.py" /opt/dual-siderouter-web/deploy/bundle_verify.py
 
-# 4. Stage backend & build venv with umask 022 so non-root dsr-web can traverse & import
 STAGE_BE="/opt/dual-siderouter-web/backend.new.${REL}"
 rm -rf "$STAGE_BE"
+# --- BEGIN_VENV_SETUP ---
 (
   umask 022
   cp -R "$RTMP/backend" "$STAGE_BE"
@@ -229,10 +248,9 @@ rm -rf "$STAGE_BE"
   chown -R root:root /opt/dual-siderouter-web/venv
   chmod -R a+rX /opt/dual-siderouter-web/venv
 )
-# Verify non-root dsr-web can actually import the staged backend using venv!
+# --- END_VENV_SETUP ---
 su -s /bin/sh dsr-web -c "PYTHONPATH='${STAGE_BE}' /opt/dual-siderouter-web/venv/bin/python -c 'import app.main'"
 
-# 5. Download (via 0600 proxy file if provided) & verify frontend bundle BEFORE touching live dirs
 if [ "$HAS_LOCAL" -eq 1 ]; then
   FE_TAR="$RTMP/deploy/local-frontend.tar.gz"
   FE_SHA="$RTMP/deploy/local-frontend.tar.gz.sha256"
@@ -257,24 +275,7 @@ python3 /opt/dual-siderouter-web/deploy/bundle_verify.py \
 chown -R root:root "$TARGET_REL"
 chmod -R a+rX "$TARGET_REL"
 
-# 6. Atomically swap backend + frontend (keeping previous backend for auto-restore!)
-PREV_BE="/opt/dual-siderouter-web/backend.prev.${REL}"
-HAD_PREV_BE=0
-if [ -d /opt/dual-siderouter-web/backend ]; then
-  mv /opt/dual-siderouter-web/backend "$PREV_BE"
-  HAD_PREV_BE=1
-fi
-mv "$STAGE_BE" /opt/dual-siderouter-web/backend
-
-python3 - "$TARGET_REL" <<'PYSWAP'
-from pathlib import Path
-import sys
-sys.path.insert(0, "/opt/dual-siderouter-web/deploy")
-from bundle_verify import atomic_swap_current
-atomic_swap_current(Path("/opt/dual-siderouter-web/releases"), Path(sys.argv[1]), Path("/opt/dual-siderouter-web/current"))
-PYSWAP
-
-# 7. Preserve existing web.env; seed example if absent
+# Preserve existing web.env; seed example if absent
 if [ ! -f /etc/dual-siderouter/web.env ]; then
   install -o root -g dsr-web -m 0640 "$RTMP/deploy/web.env.example" /etc/dual-siderouter/web.env
 fi
@@ -291,8 +292,70 @@ cat >/etc/logrotate.d/dual-siderouter-web <<'EOF'
 }
 EOF
 
-install -o root -g root -m 0644 "$RTMP/deploy/dsr-web.service" /etc/systemd/system/dsr-web.service
-systemctl daemon-reload
+# --- BEGIN_UPGRADE_COMMIT ---
+# 5. Live commit phase with unified rollback of backend, current symlink, helper, sudoers, and service
+# Note: venv is upgraded in-place (not duplicated permanently) for home-scale disk simplicity.
+PREV_BE="/opt/dual-siderouter-web/backend.prev.${REL}"
+BK_CFG="$RTMP/prev_cfg"
+mkdir -p "$BK_CFG"
+IS_UPGRADE=0
+HAD_PREV_BE=0
+PREV_CURRENT=""
+[ -L /opt/dual-siderouter-web/current ] && PREV_CURRENT="$(readlink /opt/dual-siderouter-web/current)"
+[ -d /opt/dual-siderouter-web/backend ] && IS_UPGRADE=1
+[ -f /usr/local/bin/dsr-web-helper ] && cp -a /usr/local/bin/dsr-web-helper "$BK_CFG/dsr-web-helper"
+[ -f /etc/sudoers.d/dsr-web ] && cp -a /etc/sudoers.d/dsr-web "$BK_CFG/dsr-web.sudoers"
+[ -f /etc/systemd/system/dsr-web.service ] && cp -a /etc/systemd/system/dsr-web.service "$BK_CFG/dsr-web.service"
+
+rollback_upgrade() {
+  echo "ROLLING BACK Web upgrade (${REL})..." >&2
+  local rb_ok=1
+  if [ "$HAD_PREV_BE" -eq 1 ] && [ -d "$PREV_BE" ]; then
+    rm -rf /opt/dual-siderouter-web/backend || rb_ok=0
+    mv "$PREV_BE" /opt/dual-siderouter-web/backend || rb_ok=0
+  fi
+  if [ -n "$PREV_CURRENT" ] && [ -d "$PREV_CURRENT" ]; then
+    python3 - "$PREV_CURRENT" <<'PYRB' || rb_ok=0
+from pathlib import Path
+import sys
+sys.path.insert(0, "/opt/dual-siderouter-web/deploy")
+from bundle_verify import atomic_swap_current
+atomic_swap_current(Path("/opt/dual-siderouter-web/releases"), Path(sys.argv[1]), Path("/opt/dual-siderouter-web/current"))
+PYRB
+  fi
+  [ -f "$BK_CFG/dsr-web-helper" ] && { cp -a "$BK_CFG/dsr-web-helper" /usr/local/bin/dsr-web-helper || rb_ok=0; }
+  [ -f "$BK_CFG/dsr-web.sudoers" ] && { cp -a "$BK_CFG/dsr-web.sudoers" /etc/sudoers.d/dsr-web || rb_ok=0; }
+  [ -f "$BK_CFG/dsr-web.service" ] && { cp -a "$BK_CFG/dsr-web.service" /etc/systemd/system/dsr-web.service || rb_ok=0; }
+  systemctl daemon-reload || rb_ok=0
+  if [ "$IS_UPGRADE" -eq 1 ]; then
+    systemctl restart dsr-web || rb_ok=0
+  fi
+  if [ "$rb_ok" -eq 1 ]; then
+    echo "UPGRADE_ROLLBACK_OK" >&2
+  else
+    echo "UPGRADE_ROLLBACK_FAILED" >&2
+  fi
+  exit 1
+}
+
+if [ "$IS_UPGRADE" -eq 1 ]; then
+  mv /opt/dual-siderouter-web/backend "$PREV_BE" || rollback_upgrade
+  HAD_PREV_BE=1
+fi
+mv "$STAGE_BE" /opt/dual-siderouter-web/backend || rollback_upgrade
+
+python3 - "$TARGET_REL" <<'PYSWAP' || rollback_upgrade
+from pathlib import Path
+import sys
+sys.path.insert(0, "/opt/dual-siderouter-web/deploy")
+from bundle_verify import atomic_swap_current
+atomic_swap_current(Path("/opt/dual-siderouter-web/releases"), Path(sys.argv[1]), Path("/opt/dual-siderouter-web/current"))
+PYSWAP
+
+install -o root -g root -m 0755 "$RTMP/deploy/dsr-web-helper" /usr/local/bin/dsr-web-helper || rollback_upgrade
+install -o root -g root -m 0440 "$RTMP/deploy/dsr-web.sudoers" /etc/sudoers.d/dsr-web || rollback_upgrade
+install -o root -g root -m 0644 "$RTMP/deploy/dsr-web.service" /etc/systemd/system/dsr-web.service || rollback_upgrade
+systemctl daemon-reload || rollback_upgrade
 
 if grep -q "CHANGE_ME" /etc/dual-siderouter/web.env; then
   rm -rf "$PREV_BE"
@@ -302,39 +365,32 @@ if grep -q "CHANGE_ME" /etc/dual-siderouter/web.env; then
   exit 0
 fi
 
-systemctl enable dsr-web
-if ! systemctl restart dsr-web; then
-  echo "ERROR: dsr-web failed to start; restoring previous backend & frontend!" >&2
-  if [ "$HAD_PREV_BE" -eq 1 ]; then
-    rm -rf /opt/dual-siderouter-web/backend
-    mv "$PREV_BE" /opt/dual-siderouter-web/backend
-  fi
-  python3 -c 'from pathlib import Path; import sys; sys.path.insert(0, "/opt/dual-siderouter-web/deploy"); from bundle_verify import rollback_current; rollback_current(Path("/opt/dual-siderouter-web/releases"), Path("/opt/dual-siderouter-web/current"))' || true
-  systemctl restart dsr-web || true
-  exit 1
-fi
+# Read configured WEB_BIND_HOST & WEB_PORT for health check
+HEALTH_HOST="$(awk -F= '/^WEB_BIND_HOST=/{gsub(/["'\'' ]/,"",$2); print $2; exit}' /etc/dual-siderouter/web.env || true)"
+HEALTH_PORT="$(awk -F= '/^WEB_PORT=/{gsub(/["'\'' ]/,"",$2); print $2; exit}' /etc/dual-siderouter/web.env || true)"
+HEALTH_HOST="${HEALTH_HOST:-127.0.0.1}"
+HEALTH_PORT="${HEALTH_PORT:-8088}"
+
+systemctl enable dsr-web || rollback_upgrade
+systemctl restart dsr-web || rollback_upgrade
 
 HEALTH_OK=0
 for _i in $(seq 1 10); do
-  if curl -fsS --max-time 2 http://127.0.0.1:8088/api/health >/dev/null 2>&1; then
+  BODY="$(curl -fsS --max-time 2 "http://${HEALTH_HOST}:${HEALTH_PORT}/api/health" 2>/dev/null || true)"
+  if python3 -c 'import json,sys; d=json.loads(sys.argv[1]); raise SystemExit(0 if d.get("ok") is True else 1)' "$BODY" 2>/dev/null; then
     HEALTH_OK=1
     break
   fi
   sleep 1
 done
 if [ "$HEALTH_OK" -ne 1 ]; then
-  echo "ERROR: dsr-web /api/health failed after restart; restoring previous release!" >&2
-  if [ "$HAD_PREV_BE" -eq 1 ]; then
-    rm -rf /opt/dual-siderouter-web/backend
-    mv "$PREV_BE" /opt/dual-siderouter-web/backend
-  fi
-  python3 -c 'from pathlib import Path; import sys; sys.path.insert(0, "/opt/dual-siderouter-web/deploy"); from bundle_verify import rollback_current; rollback_current(Path("/opt/dual-siderouter-web/releases"), Path("/opt/dual-siderouter-web/current"))' || true
-  systemctl restart dsr-web || true
-  exit 1
+  echo "ERROR: dsr-web http://${HEALTH_HOST}:${HEALTH_PORT}/api/health failed after restart!" >&2
+  rollback_upgrade
 fi
 
 rm -rf "$PREV_BE"
 echo "WEB_SETUP_STARTED_HEALTHY"
+# --- END_UPGRADE_COMMIT ---
 REMOTE_BODY
 } | ssh -o BatchMode=yes -o ConnectTimeout=20 "${MASTER_SSH}" \
     "bash -s -- '${RELEASE_ID}' '${FRONTEND_VERSION}' '${HAS_LOCAL_BUNDLE}'"

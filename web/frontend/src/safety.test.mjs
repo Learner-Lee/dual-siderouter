@@ -1,35 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
-// Mirrors computeUiSafety logic from src/safety.ts (verified zero-drift by tsc + test)
-function computeUiSafety({ cluster, fetchError, visibilityRefreshing, visibilityFailed }) {
-  const offlineOrStale =
-    Boolean(fetchError) ||
-    visibilityRefreshing ||
-    visibilityFailed ||
-    !cluster ||
-    cluster.nodes.ubuntu.stale ||
-    cluster.nodes.openwrt.stale;
-
-  const hardBlocked =
-    !cluster ||
-    offlineOrStale ||
-    cluster.reconciled_unknown ||
-    Boolean(cluster.write_blocked_reason) ||
-    Boolean(cluster.active_operation) ||
-    cluster.cluster_state === 'split_brain' ||
-    cluster.cluster_state === 'unknown' ||
-    cluster.cluster_state === 'recovery_unverified' ||
-    cluster.cluster_state === 'maintenance_unverified';
-
-  const safeToMaintainUbuntu =
-    Boolean(cluster) &&
-    !offlineOrStale &&
-    cluster.maintenance.safe_to_maintain_ubuntu === true &&
-    !cluster.write_blocked_reason &&
-    !cluster.reconciled_unknown;
-
-  return { writeDisabled: hardBlocked, safeToMaintainUbuntu, offlineOrStale };
+// Compile and import the REAL production src/safety.ts (zero duplicated logic!)
+const outDir = mkdtempSync(join(tmpdir(), 'dsr-safety-'));
+let computeUiSafety;
+try {
+  execFileSync(
+    resolve('node_modules/.bin/tsc'),
+    [
+      resolve('src/safety.ts'),
+      '--outDir',
+      outDir,
+      '--module',
+      'esnext',
+      '--target',
+      'es2020',
+      '--moduleResolution',
+      'bundler',
+      '--skipLibCheck',
+    ],
+    { stdio: 'inherit' },
+  );
+  const mod = await import(pathToFileURL(join(outDir, 'safety.js')).href);
+  computeUiSafety = mod.computeUiSafety;
+} finally {
+  rmSync(outDir, { recursive: true, force: true });
 }
 
 function makeMaintenanceActiveCluster() {
@@ -46,10 +46,9 @@ function makeMaintenanceActiveCluster() {
   };
 }
 
-test('Scenario 12: network error or failed Safari visibilitychange hides safe banner and disables all writes', () => {
+test('Scenario 12 (real src/safety.ts): network error, failed Safari visibilitychange, or stale node hides safe banner & disables all writes', () => {
   const healthyMaint = makeMaintenanceActiveCluster();
 
-  // Baseline fresh maintenance_active -> safeToMaintainUbuntu=true
   const ok = computeUiSafety({
     cluster: healthyMaint,
     fetchError: null,
@@ -59,7 +58,6 @@ test('Scenario 12: network error or failed Safari visibilitychange hides safe ba
   assert.equal(ok.safeToMaintainUbuntu, true);
   assert.equal(ok.writeDisabled, false);
 
-  // Network/500 fetch error -> MUST hide safe banner & disable writes!
   const netErr = computeUiSafety({
     cluster: healthyMaint,
     fetchError: 'Network error (HTTP 502)',
@@ -70,7 +68,6 @@ test('Scenario 12: network error or failed Safari visibilitychange hides safe ba
   assert.equal(netErr.writeDisabled, true);
   assert.equal(netErr.offlineOrStale, true);
 
-  // Safari visibilitychange refresh FAILED -> MUST stay locked even after refreshing=false!
   const visFail = computeUiSafety({
     cluster: healthyMaint,
     fetchError: null,
@@ -80,7 +77,6 @@ test('Scenario 12: network error or failed Safari visibilitychange hides safe ba
   assert.equal(visFail.safeToMaintainUbuntu, false);
   assert.equal(visFail.writeDisabled, true);
 
-  // Stale peer snapshot -> MUST hide safe banner & disable writes!
   const staleCluster = makeMaintenanceActiveCluster();
   staleCluster.nodes.openwrt.stale = true;
   const staleRes = computeUiSafety({

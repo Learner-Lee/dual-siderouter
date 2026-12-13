@@ -7,6 +7,7 @@ import asyncio
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -307,15 +308,30 @@ def test_scenario_5_and_6_bundle_strict_sha_and_verified_only_rollback(tmp_path:
 
 
 def test_scenario_7_umask_077_venv_creation_is_0755_traversable(tmp_path: Path):
-    venv_dir = tmp_path / "venv"
-    script = (
-        f'set -euo pipefail; umask 077; '
-        f'(umask 022; "{sys.executable}" -m venv "{venv_dir}"; chmod -R a+rX "{venv_dir}")'
-    )
-    r = subprocess.run(["bash", "-c", script], text=True, capture_output=True)
+    # Extract and execute the REAL venv creation block from web/deploy/setup-web-ubuntu.sh
+    src = (DEPLOY_DIR / "setup-web-ubuntu.sh").read_text(encoding="utf-8")
+    m = re.search(r"# --- BEGIN_VENV_SETUP ---\n(.*?)# --- END_VENV_SETUP ---", src, re.S)
+    assert m is not None, "setup-web-ubuntu.sh missing BEGIN_VENV_SETUP block"
+    sim = tmp_path / "sim_venv"
+    sbin = sim / "bin"
+    sbin.mkdir(parents=True)
+    (sim / "rtmp/backend").mkdir(parents=True)
+    (sim / "rtmp/backend/requirements.txt").write_text("", encoding="utf-8")
+    (sim / "opt/dual-siderouter-web").mkdir(parents=True)
+    # Stub chown and pip so venv creation runs 100% offline with real python3 -m venv & real chmod
+    (sbin / "chown").write_text("#!/bin/sh\nexit 0\n")
+    (sbin / "chown").chmod(0o755)
+    block = m.group(1)
+    block = block.replace("/opt/dual-siderouter-web", str(sim / "opt/dual-siderouter-web"))
+    block = block.replace("python3 -m venv", f'"{sys.executable}" -m venv')
+    block = block.replace("/pip install -q -r \"$STAGE_BE/requirements.txt\"", "/python -c 'import sys; print(sys.prefix)'")
+    script = f'set -euo pipefail\numask 077\nRTMP="{sim}/rtmp"\nSTAGE_BE="{sim}/opt/dual-siderouter-web/backend.new.r1"\n' + block
+    r = subprocess.run(["bash", "-c", script], env=dict(os.environ, PATH=f"{sbin}:{os.environ['PATH']}"), text=True, capture_output=True)
     assert r.returncode == 0, r.stderr
+    venv_dir = sim / "opt/dual-siderouter-web/venv"
     mode = os.stat(venv_dir).st_mode & 0o777
-    assert mode == 0o755, f"expected 0755, got {oct(mode)}"
+    assert mode == 0o755, f"expected 0755 on real setup-web-ubuntu.sh venv, got {oct(mode)}"
+    assert (os.stat(venv_dir / "bin/python").st_mode & 0o555) == 0o555
 
 
 def test_scenario_8_json_secret_and_proxy_uri_redacted_in_logs_and_op_details(tmp_path: Path):

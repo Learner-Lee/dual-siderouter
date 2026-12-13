@@ -31,8 +31,9 @@ class ClusterFlock:
         self._fd: int | None = None
 
     def try_acquire(self) -> bool:
+        # Non-reentrant: if this process already holds the lock fd, reject concurrent callers!
         if self._fd is not None:
-            return True
+            return False
         flags = os.O_RDWR | (os.O_CREAT if self.auto_create else 0)
         if self.auto_create:
             self.lock_path.parent.mkdir(parents=True, exist_ok=True)
