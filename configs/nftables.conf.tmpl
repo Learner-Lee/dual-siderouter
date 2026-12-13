@@ -1,0 +1,176 @@
+#!/usr/sbin/nft -f
+# ==============================================================================
+# dual-siderouter nftables Template (Ubuntu Master)
+#
+# Architecture highlights:
+# 1. Scoped table management ONLY (`table ip mihomo_nat` & `table ip mihomo`) —
+#    NEVER runs `flush ruleset` so Tailscale/Docker/UFW tables remain untouched.
+# 2. TCP uses `redirect to :7892` (not TPROXY) so Tailscale / Mac TUN / local
+#    socket semantics never break; UDP uses `tproxy to :7895`.
+# 3. Explicit single-arm SNAT (`snat to ${MASTER_IP}`) on forwarded LAN traffic
+#    prevents asymmetric routing when clients use VIP ${VIP} as gateway.
+# 4. `ct direction reply return` avoids hijacking return packets.
+# 5. Bypass sets: reserved RFC1918/CGNAT, China IPv4, `@proxy_direct_v4`,
+#    static `@tailscale_lan_v4`, and MosDNS-populated 24h `@tailscale_dyn_v4`.
+# ==============================================================================
+
+table ip mihomo_nat
+delete table ip mihomo_nat
+
+table ip mihomo
+delete table ip mihomo
+
+table ip mihomo_nat {
+    set reserved_v4 {
+        type ipv4_addr
+        flags interval
+        elements = {
+            0.0.0.0/8,
+            10.0.0.0/8,
+            100.64.0.0/10,
+            127.0.0.0/8,
+            169.254.0.0/16,
+            172.16.0.0/12,
+            192.0.0.0/24,
+            192.0.2.0/24,
+            192.168.0.0/16,
+            198.18.0.0/15,
+            224.0.0.0/4,
+            240.0.0.0/4
+        }
+    }
+
+    set proxy_direct_v4 {
+        type ipv4_addr
+        elements = { ${PROXY_DIRECT_IPS} }
+    }
+
+    set tailscale_lan_v4 {
+        type ipv4_addr
+        elements = { ${TAILSCALE_STATIC_IPS} }
+    }
+
+    set tailscale_dyn_v4 {
+        type ipv4_addr
+        flags timeout
+        timeout 24h
+    }
+
+    set china_v4 {
+        type ipv4_addr
+        flags interval
+        auto-merge
+        include "/etc/nftables.d/china_v4.elements"
+    }
+
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+
+        # Never touch loopback, reply packets, or Tailscale-marked flows
+        iifname "lo" return
+        iifname "tailscale0" return
+        ct direction reply return
+        meta mark & 0xff0000 == 0x80000 return
+
+        # Hijack LAN DNS (:53) to local MosDNS
+        ip saddr ${LAN_SUBNET} udp dport 53 redirect to :53
+        ip saddr ${LAN_SUBNET} tcp dport 53 redirect to :53
+
+        # Bypass local/reserved, direct proxy servers, Tailscale control/DERP, and China IPs
+        ip daddr @reserved_v4 return
+        ip daddr @proxy_direct_v4 return
+        ip daddr @tailscale_lan_v4 return
+        ip daddr @tailscale_dyn_v4 return
+        ip daddr @china_v4 return
+
+        # Transparent TCP proxy via Mihomo redir-port
+        ip saddr ${LAN_SUBNET} meta l4proto tcp redirect to :7892
+    }
+
+    chain output {
+        type nat hook output priority -100; policy accept;
+
+        # Avoid proxy loops for Mihomo itself, root/system Tailscale marks, and local/CN traffic
+        meta skgid "mihomo" return
+        meta mark & 0xff0000 == 0x80000 return
+        ip daddr @reserved_v4 return
+        ip daddr @proxy_direct_v4 return
+        ip daddr @tailscale_lan_v4 return
+        ip daddr @tailscale_dyn_v4 return
+        ip daddr @china_v4 return
+
+        meta l4proto tcp redirect to :7892
+    }
+
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+
+        # Explicit single-arm SNAT to base IP (never VIP) so replies always return to this host
+        oifname "${MASTER_IFACE}" ip saddr ${LAN_SUBNET} ip daddr != ${LAN_SUBNET} snat to ${MASTER_IP}
+    }
+}
+
+table ip mihomo {
+    set reserved_v4 {
+        type ipv4_addr
+        flags interval
+        elements = {
+            0.0.0.0/8,
+            10.0.0.0/8,
+            100.64.0.0/10,
+            127.0.0.0/8,
+            169.254.0.0/16,
+            172.16.0.0/12,
+            192.0.0.0/24,
+            192.0.2.0/24,
+            192.168.0.0/16,
+            198.18.0.0/15,
+            224.0.0.0/4,
+            240.0.0.0/4
+        }
+    }
+
+    set proxy_direct_v4 {
+        type ipv4_addr
+        elements = { ${PROXY_DIRECT_IPS} }
+    }
+
+    set tailscale_lan_v4 {
+        type ipv4_addr
+        elements = { ${TAILSCALE_STATIC_IPS} }
+    }
+
+    set tailscale_dyn_v4 {
+        type ipv4_addr
+        flags timeout
+        timeout 24h
+    }
+
+    set china_v4 {
+        type ipv4_addr
+        flags interval
+        auto-merge
+        include "/etc/nftables.d/china_v4.elements"
+    }
+
+    chain prerouting {
+        type filter hook prerouting priority mangle; policy accept;
+
+        iifname "lo" return
+        iifname "tailscale0" return
+        ct direction reply return
+        meta mark & 0xff0000 == 0x80000 return
+
+        ip daddr @reserved_v4 return
+        ip daddr @proxy_direct_v4 return
+        ip daddr @tailscale_lan_v4 return
+        ip daddr @tailscale_dyn_v4 return
+        ip daddr @china_v4 return
+
+        # Reject overseas QUIC (UDP/443) so browsers cleanly fall back to TCP/443
+        ip saddr ${LAN_SUBNET} udp dport 443 reject
+
+        # Transparent UDP proxy via Mihomo tproxy-port
+        ip saddr ${LAN_SUBNET} meta l4proto udp meta mark set 0x1 tproxy ip to 127.0.0.1:7895 accept
+    }
+}

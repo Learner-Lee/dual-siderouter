@@ -1,0 +1,43 @@
+# Keepalived Backup Node Config (OpenWrt)
+# Deployed via /etc/keepalived/keepalived.conf (UCI alt_config_file)
+
+global_defs {
+    router_id SIDEROUTER_BACKUP
+    enable_script_security
+    script_user root
+}
+
+vrrp_script chk_side_router {
+    script "/usr/local/bin/chk_side_router.sh"
+    interval 2
+    timeout 2
+    fall 3
+    rise 2
+    weight -60
+}
+
+vrrp_instance VI_SIDEROUTER {
+    state BACKUP
+    interface ${BACKUP_IFACE}
+    virtual_router_id ${VRRP_VRID}
+    priority ${BACKUP_PRIORITY}
+    advert_int 1
+
+    unicast_src_ip ${BACKUP_IP}
+    unicast_peer {
+        ${MASTER_IP}
+    }
+
+    authentication {
+        auth_type PASS
+        auth_pass ${VRRP_AUTH_PASS}
+    }
+
+    virtual_ipaddress {
+        ${VIP}/24 dev ${BACKUP_IFACE}
+    }
+
+    track_script {
+        chk_side_router
+    }
+}

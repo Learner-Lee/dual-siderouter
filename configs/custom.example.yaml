@@ -1,0 +1,219 @@
+# ==============================================================================
+# dual-siderouter Single-Source-of-Truth Mihomo Config Template
+# Copy to configs/custom.yaml and fill in your real proxy nodes & credentials:
+#   cp configs/custom.example.yaml configs/custom.yaml
+#
+# Notes:
+# - Used directly by OpenWrt OpenClash (Backup) and automatically transformed
+#   for Ubuntu Mihomo (Master) by ./scripts/sync_mihomo_config.sh
+# - Keep `proxies:`, `proxy-groups:`, `rule-providers:`, and `rules:` below
+#   the top-level `proxies:` line so the sync script can slice cleanly.
+# ==============================================================================
+
+port: 7890
+socks-port: 7891
+redir-port: 7892
+tproxy-port: 7895
+allow-lan: true
+bind-address: "*"
+mode: rule
+log-level: warning
+ipv6: false
+unified-delay: true
+tcp-concurrent: true
+external-controller: 0.0.0.0:9090
+secret: "CHANGE_ME_MIHOMO_API_SECRET"
+
+profile:
+  store-selected: true
+  store-fake-ip: false
+
+sniffer:
+  enable: true
+  force-dns-mapping: true
+  parse-pure-ip: true
+  override-destination: false
+  sniff:
+    HTTP:
+      ports: [80, 8080-8880]
+      override-destination: true
+    TLS:
+      ports: [443, 8443]
+    QUIC:
+      ports: [443, 8443]
+  skip-domain:
+    - Mijia Cloud
+    - dlg.io.mi.com
+    - "+.push.apple.com"
+    - "+.apple.com"
+
+dns:
+  enable: true
+  ipv6: false
+  listen: 0.0.0.0:7874
+  enhanced-mode: redir-host
+  respect-rules: false
+  default-nameserver:
+    - 223.5.5.5:53#disable-ipv6=true
+    - 223.6.6.6:53#disable-ipv6=true
+  nameserver:
+    - 127.0.0.1:53#disable-ipv6=true
+  proxy-server-nameserver:
+    - 223.5.5.5:53#disable-ipv6=true
+    - 223.6.6.6:53#disable-ipv6=true
+  direct-nameserver:
+    - 223.5.5.5:53#disable-ipv6=true
+    - 223.6.6.6:53#disable-ipv6=true
+
+proxies:
+  - name: Node-Primary-REALITY
+    type: vless
+    server: 203.0.113.10
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: www.example.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: REPLACE_WITH_PRIMARY_REALITY_PUBLIC_KEY
+      short-id: "01234567"
+
+  - name: Node-Backup-REALITY
+    type: vless
+    server: 198.51.100.20
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000002
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: www.example.org
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: REPLACE_WITH_BACKUP_REALITY_PUBLIC_KEY
+      short-id: "89abcdef"
+
+  - name: Node-CF-XHTTP
+    type: vless
+    server: cf.example.com
+    port: 8443
+    uuid: 00000000-0000-4000-8000-000000000003
+    network: ws
+    tls: true
+    udp: false
+    servername: cf.example.com
+    client-fingerprint: chrome
+    ws-opts:
+      path: /ws-example
+      headers:
+        Host: cf.example.com
+
+proxy-groups:
+  - name: VPN-Primary
+    type: fallback
+    url: https://www.gstatic.com/generate_204
+    interval: 120
+    tolerance: 80
+    proxies:
+      - Node-Primary-REALITY
+      - Node-Backup-REALITY
+      - Node-CF-XHTTP
+
+  - name: Proxy
+    type: select
+    proxies:
+      - VPN-Primary
+      - Node-Primary-REALITY
+      - Node-Backup-REALITY
+      - Node-CF-XHTTP
+      - DIRECT
+
+  - name: Apple
+    type: select
+    proxies:
+      - DIRECT
+      - Proxy
+
+  - name: iCloud
+    type: select
+    proxies:
+      - DIRECT
+      - Proxy
+
+  - name: AI-Services
+    type: select
+    proxies:
+      - VPN-Primary
+      - Node-Primary-REALITY
+      - Node-Backup-REALITY
+      - Node-CF-XHTTP
+
+  - name: GlobalMedia
+    type: select
+    proxies:
+      - Proxy
+      - DIRECT
+
+rule-providers:
+  private:
+    type: http
+    behavior: domain
+    url: "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/private.txt"
+    path: /etc/openclash/rule_provider/private.yaml
+    interval: 86400
+  apple:
+    type: http
+    behavior: domain
+    url: "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/apple.txt"
+    path: /etc/openclash/rule_provider/apple.yaml
+    interval: 86400
+  icloud:
+    type: http
+    behavior: domain
+    url: "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/icloud.txt"
+    path: /etc/openclash/rule_provider/icloud.yaml
+    interval: 86400
+  direct:
+    type: http
+    behavior: domain
+    url: "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/direct.txt"
+    path: /etc/openclash/rule_provider/direct.yaml
+    interval: 86400
+  proxy:
+    type: http
+    behavior: domain
+    url: "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/proxy.txt"
+    path: /etc/openclash/rule_provider/proxy.yaml
+    interval: 86400
+  cncidr:
+    type: http
+    behavior: ipcidr
+    url: "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/cncidr.txt"
+    path: /etc/openclash/rule_provider/cncidr.yaml
+    interval: 86400
+  lancidr:
+    type: http
+    behavior: ipcidr
+    url: "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/lancidr.txt"
+    path: /etc/openclash/rule_provider/lancidr.yaml
+    interval: 86400
+
+rules:
+  - DOMAIN-SUFFIX,home.arpa,DIRECT
+  - DOMAIN-SUFFIX,tailscale.com,DIRECT
+  - RULE-SET,private,DIRECT
+  - RULE-SET,icloud,iCloud
+  - RULE-SET,apple,Apple
+  - DOMAIN-SUFFIX,openai.com,AI-Services
+  - DOMAIN-SUFFIX,chatgpt.com,AI-Services
+  - DOMAIN-SUFFIX,anthropic.com,AI-Services
+  - DOMAIN-SUFFIX,claude.ai,AI-Services
+  - DOMAIN-SUFFIX,youtube.com,GlobalMedia
+  - RULE-SET,direct,DIRECT
+  - RULE-SET,proxy,Proxy
+  - RULE-SET,lancidr,DIRECT,no-resolve
+  - RULE-SET,cncidr,DIRECT,no-resolve
+  - MATCH,Proxy

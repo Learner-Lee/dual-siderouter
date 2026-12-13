@@ -1,0 +1,15 @@
+# Local secrets and live configurations
+.env
+configs/custom.yaml
+*.secret
+*.key
+*.pem
+
+# Backups, logs, and temporary files
+backups/
+*.log
+*.bak
+*.tmp
+.DS_Store
+__pycache__/
+*.pyc

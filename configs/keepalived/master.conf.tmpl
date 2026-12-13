@@ -1,0 +1,46 @@
+# Keepalived Master Node Config (Ubuntu)
+# Both nodes start in `state BACKUP` to prevent split-brain on cold boot.
+# Master wins after preempt_delay once its local health check passes.
+
+global_defs {
+    router_id SIDEROUTER_MASTER
+    enable_script_security
+    script_user root
+}
+
+vrrp_script chk_side_router {
+    script "/usr/local/bin/chk_side_router.sh"
+    interval 2
+    timeout 2
+    fall 3
+    rise 2
+    weight -60
+}
+
+vrrp_instance VI_SIDEROUTER {
+    state BACKUP
+    interface ${MASTER_IFACE}
+    virtual_router_id ${VRRP_VRID}
+    priority ${MASTER_PRIORITY}
+    advert_int 1
+    preempt_delay ${MASTER_PREEMPT_DELAY}
+
+    # Unicast VRRP eliminates consumer-switch / bridge multicast IGMP snooping split-brain
+    unicast_src_ip ${MASTER_IP}
+    unicast_peer {
+        ${BACKUP_IP}
+    }
+
+    authentication {
+        auth_type PASS
+        auth_pass ${VRRP_AUTH_PASS}
+    }
+
+    virtual_ipaddress {
+        ${VIP}/24 dev ${MASTER_IFACE}
+    }
+
+    track_script {
+        chk_side_router
+    }
+}

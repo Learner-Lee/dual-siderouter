@@ -1,0 +1,140 @@
+# MosDNS v5 Configuration Template for Ubuntu Master Side Router
+# Listens on 0.0.0.0:53 (UDP + TCP), splits CN vs overseas DNS,
+# answers local health check (${HEALTH_PROBE_DOMAIN} -> ${VIP}),
+# blocks HTTPS/SVCB (qtype 65) to avoid IPv6/ECH bypass quirks,
+# and populates nftables @tailscale_dyn_v4 dynamically for Tailscale control/DERP.
+
+log:
+  level: warn
+  file: "/var/log/mosdns.log"
+
+plugins:
+  - tag: lazy_cache
+    type: cache
+    args:
+      size: 16384
+      lazy_cache_ttl: 86400
+
+  - tag: local_hosts
+    type: hosts
+    args:
+      entries:
+        - "${HEALTH_PROBE_DOMAIN} ${VIP}"
+
+  - tag: geosite_cn
+    type: domain_set
+    args:
+      files:
+        - "/etc/mosdns/rules/geosite_cn.txt"
+
+  - tag: geoip_cn
+    type: ip_set
+    args:
+      files:
+        - "/etc/mosdns/rules/geoip_cn.txt"
+
+  - tag: tailscale_domains
+    type: domain_set
+    args:
+      exps:
+        - "domain:tailscale.com"
+        - "domain:tailscale.io"
+        - "domain:ts.net"
+
+  - tag: forward_local
+    type: forward
+    args:
+      concurrent: 2
+      upstreams:
+        - addr: "https://223.5.5.5/dns-query"
+          dial_addr: "223.5.5.5:443"
+          idle_timeout: 30
+        - addr: "https://223.6.6.6/dns-query"
+          dial_addr: "223.6.6.6:443"
+          idle_timeout: 30
+
+  - tag: forward_remote
+    type: forward
+    args:
+      concurrent: 2
+      upstreams:
+        - addr: "https://1.1.1.1/dns-query"
+          dial_addr: "1.1.1.1:443"
+          socks5: "127.0.0.1:7891"
+          idle_timeout: 30
+        - addr: "https://8.8.8.8/dns-query"
+          dial_addr: "8.8.8.8:443"
+          socks5: "127.0.0.1:7891"
+          idle_timeout: 30
+
+  - tag: query_is_cn
+    type: sequence
+    args:
+      - exec: $forward_local
+      - matches: "!resp_ip $geoip_cn"
+        exec: drop_resp
+
+  - tag: fallback_seq
+    type: fallback
+    args:
+      primary: query_is_cn
+      secondary: forward_remote
+      threshold: 500
+      always_standby: true
+
+  - tag: main_sequence
+    type: sequence
+    args:
+      # Block IPv6 AAAA and HTTPS/SVCB (type 65) to keep pure IPv4 transparent proxy clean
+      - matches: qtype 28 65
+        exec: reject 0
+
+      # Local HA health probe (zero external network dependency)
+      - exec: $local_hosts
+      - matches: has_resp
+        exec: accept
+
+      # Cache lookup
+      - exec: $lazy_cache
+      - matches: has_resp
+        exec: accept
+
+      # Tailscale domains: resolve directly & dynamically populate nftables bypass sets
+      - matches: qname $tailscale_domains
+        exec: $forward_local
+      - matches:
+          - qname $tailscale_domains
+          - has_resp
+        exec: nftset ip,mihomo_nat,tailscale_dyn_v4,ipv4_addr,32
+      - matches:
+          - qname $tailscale_domains
+          - has_resp
+        exec: nftset ip,mihomo,tailscale_dyn_v4,ipv4_addr,32
+      - matches:
+          - qname $tailscale_domains
+          - has_resp
+        exec: accept
+
+      # Domestic domains -> AliDNS IP-DoH
+      - matches: qname $geosite_cn
+        exec: $forward_local
+      - matches:
+          - qname $geosite_cn
+          - has_resp
+        exec: accept
+
+      # Everything else -> CN/Overseas fallback
+      - exec: $fallback_seq
+      - exec: accept
+
+  - tag: udp_server
+    type: udp_server
+    args:
+      entry: main_sequence
+      listen: ":53"
+
+  - tag: tcp_server
+    type: tcp_server
+    args:
+      entry: main_sequence
+      listen: ":53"
