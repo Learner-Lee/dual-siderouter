@@ -185,7 +185,7 @@ class ClusterCoordinator:
                     return
 
             # Generic Web-originated reconciled_unknown (non-CLI, non-maintenance)
-            if self.reconciled_unknown and st == "reconciled_unknown" and src != "cli" and act not in ("maintenance_enter", "maintenance_exit"):
+            if self.reconciled_unknown and st == "reconciled_unknown" and src == "web" and persisted.get("op_id") != "corrupted" and act not in ("maintenance_enter", "maintenance_exit"):
                 ev = self.evaluate(ignore_reconciled=True)
                 if ev.cluster_state in ("normal", "maintenance_active", "failover"):
                     persisted["status"] = "reconciled_ok"

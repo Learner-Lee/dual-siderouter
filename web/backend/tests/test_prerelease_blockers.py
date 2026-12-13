@@ -335,18 +335,42 @@ def test_p0b_cli_in_progress_recovers_only_on_matching_completed_and_lock_releas
                 _write_cli_state(of_neg, op_id="cli-sync-different", op_status="completed")
             el.release()
 
-            await c.refresh_all(force=True)
-            assert c.reconciled_unknown is True, f"{neg_case} must NOT auto-clear reconciled_unknown"
-
             transport = httpx.ASGITransport(app=a_neg, client=("127.0.0.1", 50000))
             async with httpx.AsyncClient(transport=transport, base_url=VALID_ORIGIN) as client:
                 csrf = await _login(client)
-                resp = await client.post(
-                    "/api/actions/restart",
-                    json={"node": "ubuntu", "service": "mihomo"},
-                    headers={"Origin": VALID_ORIGIN, "X-CSRF-Token": csrf},
-                )
-                assert resp.status_code == 409, f"{neg_case} must keep writes blocked with 409"
+                refresh_rounds = 3 if neg_case == "corrupt" else 1
+                for round_idx in range(1, refresh_rounds + 1):
+                    await c.refresh_all(force=True)
+                    assert c.reconciled_unknown is True, (
+                        f"{neg_case} refresh #{round_idx} must NOT auto-clear reconciled_unknown"
+                    )
+                    if neg_case == "corrupt":
+                        assert of_neg.read_bytes() == b"{broken-json", (
+                            f"corrupt refresh #{round_idx} must NOT overwrite raw bytes on disk"
+                        )
+                    resp = await client.post(
+                        "/api/actions/restart",
+                        json={"node": "ubuntu", "service": "mihomo"},
+                        headers={"Origin": VALID_ORIGIN, "X-CSRF-Token": csrf},
+                    )
+                    assert resp.status_code == 409, (
+                        f"{neg_case} refresh #{round_idx} must keep writes blocked with 409"
+                    )
+
+                if neg_case == "corrupt":
+                    r_conf = await client.post(
+                        "/api/actions/reconcile/confirm",
+                        json={"confirm_verified": True},
+                        headers={"Origin": VALID_ORIGIN, "X-CSRF-Token": csrf},
+                    )
+                    assert r_conf.status_code == 200
+                    assert c.reconciled_unknown is False
+                    r_after = await client.post(
+                        "/api/actions/restart",
+                        json={"node": "ubuntu", "service": "mihomo"},
+                        headers={"Origin": VALID_ORIGIN, "X-CSRF-Token": csrf},
+                    )
+                    assert r_after.status_code == 202
 
         try:
             asyncio.run(_run_neg())
